@@ -14,6 +14,19 @@ it does not fork or modify them. Direct-download apps cannot be added to MAS.
 This early release makes the boundary visible: automatic updates, adoption
 candidates, vendor-installer steps, and unsupported apps are reported separately.
 
+## Terminal preview
+
+The compact check view is in development. It shows update status and skill warnings in one panel.
+
+```text
+╭─ update-apps ──────────────────────────────────────╮
+│ ✓ Managed apps up to date                          │
+│ ! Skills · 127 to review · 24 broken links         │
+╰────────────────────────────────────────────────────╯
+```
+
+[Chartli](https://github.com/ahmadawais/chartli) adds bars when several sources have updates.
+
 ## Install
 
 Requires macOS, Python 3.9+, [Homebrew](https://brew.sh), and
