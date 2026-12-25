@@ -3,6 +3,7 @@ import io
 import json
 import plistlib
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,9 +31,57 @@ class AppUpdaterTests(unittest.TestCase):
         response.__exit__ = Mock(return_value=False)
         return response
 
+    @staticmethod
+    def inventory_responses(brew='{"casks": [], "formulae": []}', store=""):
+        # Match the request, since either worker may reach capture first.
+        replies = {
+            ("brew", "info", "--json=v2", "--installed"): brew,
+            ("mas", "list", "--json"): store,
+        }
+        return lambda args: replies[tuple(args)]
+
+    def test_inventory_reads_overlap_and_app_store_ownership_wins(self):
+        self.bundle("Stats", "eu.exelban.Stats", "3.0.23")
+        brew = {"casks": [{"token": "stats", "artifacts": [{"app": ["Stats.app"]}]}]}
+        reply = self.inventory_responses(json.dumps(brew), json.dumps([{"bundleID": "eu.exelban.Stats"}]))
+        both_started = threading.Barrier(2, timeout=5)
+
+        def read(args):
+            both_started.wait()
+            return reply(args)
+
+        with patch.object(app, "HOME_DIR", self.root), \
+                patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=read) as capture:
+            inventory = app.discover()
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(inventory["apps"][0]["source"], "app-store")
+        self.assertEqual(inventory["homebrew_casks"], ["stats"])
+
+    def test_inventory_errors_keep_homebrew_first_when_mas_fails_first(self):
+        store_started = threading.Event()
+
+        def fail(args):
+            if args[0] == "mas":
+                store_started.set()
+                raise RuntimeError("MAS unavailable")
+            if not store_started.wait(timeout=5):
+                raise AssertionError("MAS inventory was never requested")
+            raise RuntimeError("Homebrew unavailable")
+
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app, "HOME_DIR", self.root), \
+                patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=fail), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = app.main(["--json", "list"])
+        result = json.loads(out.getvalue())
+        self.assertEqual(code, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["message"], "Homebrew unavailable")
+
     def test_installed_insomnia_resolves_to_keep_awake_project(self):
         bundle = self.bundle("Insomnia", "com.kgarg.insomnia", "0.1.0")
-        with patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), patch.object(app, "capture", side_effect=[json.dumps({"casks": [], "formulae": []}), ""]):
+        with patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=self.inventory_responses()):
             inventory = app.discover()
         self.assertEqual(inventory["apps"][0]["source"], "github")
         self.assertEqual(inventory["apps"][0]["updater"], "insomnia-keep-awake")
@@ -44,7 +93,8 @@ class AppUpdaterTests(unittest.TestCase):
         receipt = bundle / "Contents/_MASReceipt"
         receipt.mkdir()
         (receipt / "receipt").touch()
-        with patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), patch.object(app, "capture", side_effect=[json.dumps({"casks": [], "formulae": []}), ""]):
+        with patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=self.inventory_responses()):
             inventory = app.discover()
         self.assertEqual(inventory["apps"][0]["source"], "app-store")
 

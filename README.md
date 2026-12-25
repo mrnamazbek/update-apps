@@ -188,6 +188,30 @@ account; package managers and vendor installers manage their own authentication.
 Public GitHub checks are unauthenticated and subject to GitHub's rate limit.
 Check-only commands may refresh metadata or caches but do not install updates.
 
+## Inventory performance
+
+`update-apps list` reads Homebrew and Mac App Store inventories concurrently.
+It processes results in a fixed order and keeps App Store ownership checks
+ahead of Homebrew matching.
+
+| Build | Runs per version | Sequential | Concurrent | Time saved | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Public CLI (0.1.0) | 45 | 851.0 ms | 789.5 ms | 7.2% | 110.5 → 111.5 MiB |
+| Development build (0.2.0) | 45 | 797.1 ms | 734.8 ms | 7.8% | 105.6 → 106.0 MiB |
+
+On an Apple M3 Mac with 63 installed apps, Fast Anything 4.0.1 interleaved
+the original command, an unchanged control, and the optimized command.
+The public CLI's 95% speedup interval was 1.075× to 1.082×.
+Standard output matched byte for byte within each comparison.
+
+```sh
+/usr/bin/python3 update_apps.py --json list
+```
+
+Times are medians for this read-only command on Python 3.9.6. RSS uses the
+largest individual process peak reported by macOS. Results depend on the
+machine and installed apps. The benchmark excludes downloads and installs.
+
 ## Development
 
 ```sh

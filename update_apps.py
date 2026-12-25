@@ -144,8 +144,12 @@ def app_info(path):
 
 
 def discover():
-    brew = json.loads(capture(["brew", "info", "--json=v2", "--installed"]))
-    store_apps = json_lines(capture(["mas", "list", "--json"]))
+    # Read both inventories concurrently, then check results in provider order.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        brew_query = pool.submit(capture, ["brew", "info", "--json=v2", "--installed"])
+        store_query = pool.submit(capture, ["mas", "list", "--json"])
+    brew = json.loads(brew_query.result())
+    store_apps = json_lines(store_query.result())
     store_ids = {entry.get("bundleID") for entry in store_apps}
     managed_names = {}
     for cask in brew.get("casks", []):
