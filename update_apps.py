@@ -67,7 +67,7 @@ def capture(args, timeout=120):
 
 
 def execute(args):
-    print("Running: " + shlex.join(args), file=sys.stderr, flush=True)
+    print("Running: " + ui.safe_line(shlex.join(args)), file=sys.stderr, flush=True)
     # Keep stdout machine-readable in --json mode; managers own their auth prompts.
     env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
     return subprocess.run(args, stdout=sys.stderr, env=env).returncode
@@ -291,6 +291,26 @@ def verify_app(bundle, bundle_id, team_id):
     return info
 
 
+def stop_own_duobar():
+    """Only signal and wait for DuoBar processes owned by the updating user."""
+    match = ["-u", str(os.geteuid()), "-x", "DuoBar"]
+
+    def running():
+        code = subprocess.run(["pgrep", *match], stdout=subprocess.DEVNULL).returncode
+        if code not in (0, 1):
+            raise RuntimeError("Cannot check whether DuoBar is running")
+        return code == 0
+
+    if not running():
+        return False
+    subprocess.run(["pkill", "-TERM", *match], check=True)
+    for _ in range(10):
+        if not running():
+            return True
+        time.sleep(0.5)
+    raise RuntimeError("DuoBar did not quit. No files replaced")
+
+
 def duobar_update(app):
     status = release_status(app)
     if not status["update_available"]:
@@ -317,15 +337,7 @@ def duobar_update(app):
         capture(["ditto", str(mount / "DuoBar.app"), str(staging)])
         if not os.access(Path(app["path"]).parent, os.W_OK) or not os.access(HOME_DIR / ".Trash", os.W_OK):
             raise RuntimeError("App or Trash directory is not writable; no app was closed or replaced")
-        was_running = subprocess.run(["pgrep", "-x", "DuoBar"], stdout=subprocess.DEVNULL).returncode == 0
-        if was_running:
-            subprocess.run(["pkill", "-TERM", "-x", "DuoBar"], check=True)
-            for _ in range(10):
-                if subprocess.run(["pgrep", "-x", "DuoBar"], stdout=subprocess.DEVNULL).returncode:
-                    break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError("DuoBar did not quit; no files replaced")
+        was_running = stop_own_duobar()
         trash = HOME_DIR / ".Trash" / ("DuoBar-" + app["version"] + "-" + str(time.time_ns()) + ".app")
         try:
             Path(app["path"]).rename(trash)
@@ -427,8 +439,9 @@ def doctor():
 def human_output(data):
     if "apps" in data:
         for app in data["apps"]:
-            print("{:<25} {:<17} {:<21} {}".format(app["name"], app["version"], app["source"], app["updater"]))
-        print("\nCoverage: " + ", ".join("{} {}".format(count, source) for source, count in data["counts"].items()))
+            ui.plain_line("{:<25} {:<17} {:<21} {}".format(app["name"], app["version"], app["source"], app["updater"]))
+        print()
+        ui.plain_line("Coverage: " + ", ".join("{} {}".format(count, source) for source, count in data["counts"].items()))
     elif "checks" in data:
         for item in data["checks"]:
             if "name" in item:
@@ -437,31 +450,32 @@ def human_output(data):
                     note += " — release ordering needs review"
                 if item["source"] == "homebrew-candidate":
                     note += " — can adopt" if item["adoptable"] else " — vendor action needed"
-                print("{}: {} (latest {}){}".format(item["name"], item["installed"], item["latest"], note))
+                ui.plain_line("{}: {} (latest {}){}".format(item["name"], item["installed"], item["latest"], note))
             else:
-                print(item["source"] + " pending updates:")
+                ui.plain_line(item["source"] + " pending updates:")
                 groups = item["outdated"]
                 entries = (groups.get("formulae", []) + groups.get("casks", [])) if isinstance(groups, dict) else groups
                 if not entries:
-                    print("  None")
+                    ui.plain_line("  None")
                 for entry in entries:
                     name = entry.get("name") or entry.get("displayName") or str(entry.get("adamID", "app"))
                     installed = entry.get("installed_versions") or entry.get("installed_version") or entry.get("version", "")
-                    latest = entry.get("current_version") or entry.get("latestVersion") or "App Store update"
+                    latest = ui.target_version(entry) or "App Store update"
                     if isinstance(installed, list):
                         installed = ", ".join(installed)
-                    print("  {}: {} -> {}".format(name, installed, latest))
+                    ui.plain_line("  {}: {} -> {}".format(name, installed, latest))
         for error in data["errors"]:
-            print("Check failed: " + json.dumps(error))
-        print("\n{} Homebrew adoption candidates; {} apps use their vendor's own updater.".format(len(data["adoption_candidates"]), len(data["vendor_managed"])))
-        print("Use update-apps list for exact coverage. Checks never install updates.")
+            ui.plain_line("Check failed: " + json.dumps(error))
+        print()
+        ui.plain_line("{} Homebrew adoption candidates; {} apps use their vendor's own updater.".format(len(data["adoption_candidates"]), len(data["vendor_managed"])))
+        ui.plain_line("Use update-apps list for exact coverage. Checks never install updates.")
     elif "results" in data:
         for item in data["results"]:
-            print("{}: {}{}".format(item["name"], item["status"], " — " + item["reason"] if item.get("reason") else ""))
+            ui.plain_line("{}: {}{}".format(item["name"], item["status"], " — " + item["reason"] if item.get("reason") else ""))
         if data.get("vendor_managed"):
-            print("Vendor-managed apps not updated: " + ", ".join(app["name"] for app in data["vendor_managed"]))
+            ui.plain_line("Vendor-managed apps not updated: " + ", ".join(app["name"] for app in data["vendor_managed"]))
         for error in data.get("errors", []):
-            print(error)
+            ui.plain_line(error)
     else:
         print(json.dumps(data, indent=2))
 
@@ -547,7 +561,7 @@ def main(argv=None):
         if as_json:
             print(json.dumps({"ok": False, "error": {"type": type(error).__name__, "message": str(error)}}))
         else:
-            print("update-apps: " + str(error), file=sys.stderr)
+            ui.plain_line("update-apps: " + str(error), file=sys.stderr)
         return 1
 
 

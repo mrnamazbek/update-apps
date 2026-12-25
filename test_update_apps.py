@@ -100,6 +100,20 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertTrue(json.loads(output.getvalue())["ok"])
         update.assert_not_called()
 
+    def test_duobar_process_checks_and_quit_only_target_the_updating_user(self):
+        with patch.object(app.os, "geteuid", return_value=501), patch.object(app.subprocess, "run") as run:
+            run.side_effect = [Mock(returncode=0), Mock(returncode=0), Mock(returncode=1)]
+            self.assertTrue(app.stop_own_duobar())
+            match = ["-u", "501", "-x", "DuoBar"]
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["pgrep", *match], ["pkill", "-TERM", *match], ["pgrep", *match]])
+
+    def test_duobar_process_lookup_error_stops_before_quit(self):
+        with patch.object(app.subprocess, "run", return_value=Mock(returncode=2)) as run:
+            with self.assertRaisesRegex(RuntimeError, "Cannot check"):
+                app.stop_own_duobar()
+            run.assert_called_once()
+
     def duobar_release(self):
         return {"update_available": True, "latest": "1.3.3", "release": {"assets": [{
             "name": "DuoBar-1.3.3.dmg", "digest": "sha256:" + "0" * 64,

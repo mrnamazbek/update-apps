@@ -28,9 +28,17 @@ def checking(enabled):
         print("\r" + " " * len(message) + "\r", end="", file=sys.stderr, flush=True)
 
 
+def safe_line(value):
+    """Keep column padding, but never interpret metadata as terminal instructions."""
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def plain_line(value, *, file=None):
+    print(safe_line(value), file=file)
+
+
 def clean(value):
-    """Treat labels, versions and provider messages as text, never terminal controls."""
-    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+    return " ".join(safe_line(value).split())
 
 
 def cell_width(char):
@@ -108,12 +116,17 @@ def chartli_bars(executable, counts, columns):
             for label in labels]
 
 
+def target_version(entry):
+    return (entry.get("current_version") or entry.get("newVersion")
+            or entry.get("latestVersion") or entry.get("latest"))
+
+
 def versions(entry):
     name = entry.get("name") or entry.get("displayName") or entry.get("adamID", "App")
     old = entry.get("installed_versions") or entry.get("installed_version") or entry.get("installed") or entry.get("version")
     if isinstance(old, list):
         old = ", ".join(map(str, old))
-    new = entry.get("current_version") or entry.get("latestVersion") or entry.get("latest")
+    new = target_version(entry)
     change = f"{old} → {new}" if old and new else new or old or "Update available"
     return clean(name), clean(change)
 

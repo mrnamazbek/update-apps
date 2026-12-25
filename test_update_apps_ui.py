@@ -52,6 +52,17 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("1.0 → 1.2", out.getvalue())
         self.assertIn("3 → 4", out.getvalue())
 
+    def test_mas_installed_and_new_versions_in_terminal_and_plain_text(self):
+        data = preview(0)
+        data["checks"][1]["outdated"] = [
+            {"name": "Editor", "version": "1.2", "newVersion": "1.3", "installerVersionID": "99"}]
+        with terminal() as out:
+            ui.Report().show(data)
+            self.assertIn("1.2 → 1.3", out.getvalue())
+        with terminal() as out:
+            app.human_output(data)
+            self.assertIn("1.2 -> 1.3", out.getvalue())
+
     def test_current_and_single_source_skip_chartli(self):
         with terminal() as out, patch.object(ui.shutil, "which") as which:
             ui.Report().show({"checks": [{"source": "app-store", "outdated": []}]})
@@ -180,3 +191,14 @@ class TerminalTests(unittest.TestCase):
                 raise RuntimeError("offline")
         self.assertIn("Checking for updates", err.getvalue())
         self.assertTrue(err.getvalue().endswith("\r"))
+
+    def test_plain_views_cannot_emit_terminal_controls_from_metadata(self):
+        label = "Odd\033[2J\n\rApp\u202e\007"
+        data = {"apps": [{"name": label, "version": "1", "source": "vendor", "updater": "vendor"}],
+                "counts": {"vendor": 1}}
+        with terminal() as out:
+            app.human_output(data)
+            app.human_output({"results": [{"name": "Agent", "status": "failed", "reason": label}]})
+        self.assertNotRegex(out.getvalue(), r"[\x00-\x09\x0b-\x1f\u202e]")
+        self.assertEqual(out.getvalue().count("Odd"), 2)
+        self.assertNotIn("\nApp", out.getvalue())
