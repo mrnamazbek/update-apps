@@ -27,4 +27,4 @@ Repository = "https://github.com/mrnamazbek/update-apps"
 Issues = "https://github.com/mrnamazbek/update-apps/issues"
 
 [tool.setuptools]
-py-modules = ["update_apps"]
+py-modules = ["update_apps", "update_apps_ui"]

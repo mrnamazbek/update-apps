@@ -21,6 +21,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import update_apps_ui as ui
+
 VERSION = "0.1.0"
 HOME_DIR = Path.home()
 APP_DIRS = (Path("/Applications"), HOME_DIR / "Applications")
@@ -467,10 +469,12 @@ def human_output(data):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
-    argv = [arg for arg in argv if arg != "--json"]
+    plain = "--plain" in argv
+    argv = [arg for arg in argv if arg not in ("--json", "--plain")]
     parser = argparse.ArgumentParser(prog="update-apps", description="Update installed macOS tools through MAS, Homebrew and verified vendor sources. With no subcommand, update all supported tools.")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--json", action="store_true", help="Emit a stable JSON envelope (also accepted after subcommands)")
+    parser.add_argument("--plain", action="store_true", help="Show full details without charts")
     subs = parser.add_subparsers(dest="command")
     subs.add_parser("doctor", help="Check required tools and explain authentication")
     subs.add_parser("list", help="List installed apps, identities and updater coverage")
@@ -526,7 +530,8 @@ def main(argv=None):
                 with lock:
                     data = {"results": [safe_adopt(app, args.dry_run) for app in candidates]}
             elif command == "check" or getattr(args, "dry_run", False):
-                data = check_updates(inventory)
+                with ui.checking(not (as_json or plain)):
+                    data = check_updates(inventory)
             else:
                 with update_lock():
                     data = update(inventory)
@@ -535,7 +540,7 @@ def main(argv=None):
             incomplete = True
         if as_json:
             print(json.dumps({"ok": not incomplete, "data": data}))
-        else:
+        elif plain or command not in ("check", "update", "list") or not ui.Report().show(data):
             human_output(data)
         return 2 if incomplete else 0
     except Exception as error:

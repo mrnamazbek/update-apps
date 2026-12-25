@@ -16,16 +16,35 @@ candidates, vendor-installer steps, and unsupported apps are reported separately
 
 ## Terminal preview
 
-The compact check view is in development. It shows update status and skill warnings in one panel.
+`update-apps check` groups pending updates by source. Failures and manual steps
+appear first. When everything is current, the app check takes just two lines.
 
 ```text
-╭─ update-apps ──────────────────────────────────────╮
-│ ✓ Managed apps up to date                          │
-│ ! Skills · 127 to review · 24 broken links         │
-╰────────────────────────────────────────────────────╯
+  update-apps  /  Check  ────────────────────────────────
+  ↑  3 app updates available
+     Brew formulae  2  ████████████████████
+       gh           2.106.1 → 2.107.0
+       python@3.13  3.13.15 → 3.13.18
+     Brew casks     1  ▓▓▓▓▓▓▓▓▓▓
+       codex        0.175.0 → 0.177.1
+  ›  Run update-apps to apply updates
 ```
 
-[Chartli](https://github.com/ahmadawais/chartli) adds bars when several sources have updates.
+After a run, **Updated** identifies an app that changed. **Completed** means a
+manager finished successfully. It may have found nothing to update. Use
+`update-apps list` to see which source manages each app.
+
+- **Full detail.** The preview shows up to five items per source. Run
+  `update-apps check --plain` to see every item.
+- **Color.** Set `NO_COLOR=1` to keep the layout and turn off ANSI styling.
+  Text and symbols carry the same status information.
+- **Scripts.** Pipes and simple terminals use text. Use `--json` for automation.
+
+Optional [Chartli](https://github.com/ahmadawais/chartli) bars compare sources
+on one scale when at least two have updates and the terminal has room. The
+numbers and versions stay visible without Chartli. To enable bars with Node.js
+installed, run `npm install -g --prefix "$HOME/.local" chartli@1.0.0` and
+include `~/.local/bin` in your `PATH`.
 
 ## Install
 

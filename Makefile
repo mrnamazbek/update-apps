@@ -8,4 +8,5 @@ test:
 
 install-local:
 	install -d "$(BIN_DIR)"
+	install -m 644 update_apps_ui.py "$(BIN_DIR)/update_apps_ui.py"
 	install -m 755 update_apps.py "$(BIN_DIR)/update-apps"
