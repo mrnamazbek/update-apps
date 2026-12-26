@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -50,6 +51,64 @@ class SkillUpdatesTests(unittest.TestCase):
         (path / ".git/config").write_text(f'[remote "origin"]\n\turl = https://github.com/{origin}.git\n')
         (path / ".complete").touch()
         return path
+
+    def test_digest_matches_existing_receipts_in_component_order(self):
+        root = self.home / "sample"
+        (root / "a").mkdir(parents=True)
+        (root / "a.txt").write_bytes(b"")
+        (root / "a.txt").chmod(0o600)
+        body = bytes(range(256)) * 1025
+        script = root / "a/script"
+        script.write_bytes(body)
+        script.chmod(0o751)
+        (root / "a/link").symlink_to("../../external")
+        (root / "empty").mkdir()
+        for name in (".git", "__pycache__", ".DS_Store"):
+            (root / "a" / name).mkdir()
+            (root / "a" / name / "ignored").write_text("ignored")
+
+        # A Path compares a whole component before moving to the next one.
+        payload = (b"a\0dir\0a/link\0link\0../../external"
+                   b"a/script\0file\0" b"73\0" + body +
+                   b"a.txt\0file\0" b"0\0empty\0dir\0")
+        expected = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(skills.digest_tree(root), expected)
+        (self.home / "external").write_text("outside")
+        self.assertEqual(skills.digest_tree(root), expected)
+        script.chmod(0o600)
+        self.assertNotEqual(skills.digest_tree(root), expected)
+
+    def test_digest_does_not_follow_replaced_file_or_directory(self):
+        root = self.home / "sample"
+        root.mkdir()
+        original_open = os.open
+        for kind in ("file", "directory"):
+            with self.subTest(kind=kind):
+                entry = root / kind
+                saved = self.home / kind
+                if kind == "file":
+                    entry.write_text("local")
+                else:
+                    self.skill(entry)
+
+                def replace_then_open(name, flags, *args, **kwargs):
+                    if name == kind and not entry.is_symlink():
+                        entry.rename(saved)
+                        entry.symlink_to(saved)
+                    return original_open(name, flags, *args, **kwargs)
+
+                with patch.object(os, "open", side_effect=replace_then_open):
+                    with self.assertRaises(OSError):
+                        skills.digest_tree(root)
+                self.assertTrue(entry.is_symlink())
+                self.assertIsNone(skills.digest_tree(entry))
+
+    def test_digest_rejects_special_files(self):
+        root = self.home / "sample"
+        root.mkdir()
+        os.mkfifo(root / "pipe")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported file"):
+            skills.digest_tree(root)
 
     def test_shared_links_are_inventoried_but_never_copied(self):
         canonical = self.skill(self.home / ".codex/skills/custom")

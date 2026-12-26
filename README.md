@@ -331,6 +331,36 @@ Times are medians for this read-only command on Python 3.9.6. RSS uses the
 largest individual process peak reported by macOS. Results depend on the
 machine and installed apps. The benchmark excludes downloads and installs.
 
+## Skill performance
+
+The optimized Python implementation cut median catalog time by **27%** and
+local snapshot comparison time by **36%**. It walks directories in sorted
+order and reads files in 128 KiB chunks. Existing skill fingerprints stay valid.
+
+| Implementation | Catalog time | Peak RSS | Snapshot time | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Original Python | 1,328 ms | 40.2 MiB | 832 ms | 22.8 MiB |
+| **Optimized Python** | **967 ms** | **29.1 MiB** | 529 ms | **20.8 MiB** |
+| Python + Rust prototype | 982 ms | 30.6 MiB | **521 ms** | 23.8 MiB |
+| Python + Blood prototype | 1,028 ms | 30.3 MiB | 522 ms | 25.1 MiB |
+
+- **Catalog** ran `update-apps --json skills catalog` on 1,778 entries across
+  1,625 directories. It hashed 181 directories to check for duplicates.
+- **Snapshot** measured local inventory and comparison of 1,493 managed skills
+  with a cached GitHub snapshot. It excluded network requests and installation.
+
+Both prototypes kept the Python CLI and delegated tree hashing to a separate
+process. Blood fell back to Python for trees with symlinks or files over 16 MiB.
+The fastest prototype saved less than 9 ms on the snapshot comparison and used
+more memory. The CLI keeps the Python implementation without extra dependencies.
+
+Measured on an Apple M3 Mac with 24 GiB RAM using a development build with
+Python 3.9.6, Rust 1.101.0 and Blood 0.0.23. Times are medians of seven
+interleaved runs per implementation after warmup, including process startup.
+Output matched byte for byte. Memory figures are medians of five separate
+peak RSS measurements, sampled about every 4 ms across the CLI and its helper.
+Summing RSS can count shared pages twice and sampling can miss short peaks.
+
 ## Development
 
 ```sh

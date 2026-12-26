@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -279,22 +280,47 @@ def digest_tree(path):
     if not path.is_dir() or path.is_symlink():
         return None
     digest = hashlib.sha256()
-    for item in sorted(path.rglob("*")):
-        relative = item.relative_to(path)
-        if any(part in (".git", "__pycache__", ".DS_Store") for part in relative.parts):
-            continue
-        digest.update(str(relative).encode() + b"\0")
-        if item.is_symlink():
-            digest.update(b"link\0" + os.readlink(item).encode())
-        elif item.is_file():
-            digest.update(b"file\0" + str(item.stat().st_mode & 0o111).encode() + b"\0")
-            with item.open("rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        elif item.is_dir():
-            digest.update(b"dir\0")
-        else:
-            raise RuntimeError("Unsupported file in skill: " + str(item))
+
+    def visit(directory, prefix):
+        # Traverse in Path component order. Keep directory handles open so a
+        # replaced link cannot redirect a later read to a different tree.
+        with os.scandir(directory) as entries:
+            ordered = sorted(entries, key=lambda item: item.name)
+        for item in ordered:
+            name = item.name
+            if name in (".git", "__pycache__", ".DS_Store"):
+                continue
+            relative = prefix + name
+            digest.update(relative.encode() + b"\0")
+            if item.is_symlink():
+                digest.update(b"link\0" + os.readlink(name, dir_fd=directory).encode())
+            elif item.is_file(follow_symlinks=False):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                try:
+                    mode = os.fstat(fd).st_mode
+                    if not stat.S_ISREG(mode):
+                        raise RuntimeError("Unsupported file in skill: " + str(path / relative))
+                    digest.update(b"file\0" + str(mode & 0o111).encode() + b"\0")
+                    while chunk := os.read(fd, 128 * 1024):
+                        digest.update(chunk)
+                finally:
+                    os.close(fd)
+            elif item.is_dir(follow_symlinks=False):
+                digest.update(b"dir\0")
+                child = os.open(name, directory_flags, dir_fd=directory)
+                try:
+                    visit(child, relative + os.sep)
+                finally:
+                    os.close(child)
+            else:
+                raise RuntimeError("Unsupported file in skill: " + str(path / relative))
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root = os.open(path, directory_flags)
+    try:
+        visit(root, "")
+    finally:
+        os.close(root)
     return digest.hexdigest()
 
 
