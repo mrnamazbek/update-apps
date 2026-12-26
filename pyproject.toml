@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mac-update-apps"
-version = "0.1.0"
+version = "0.2.0"
 description = "One command for macOS updates across Homebrew, MAS and selected developer sources"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -27,4 +27,4 @@ Repository = "https://github.com/mrnamazbek/update-apps"
 Issues = "https://github.com/mrnamazbek/update-apps/issues"
 
 [tool.setuptools]
-py-modules = ["update_apps", "update_apps_ui"]
+py-modules = ["update_apps", "update_apps_ui", "skill_updates", "skill_merge", "skill_sources", "skill_index"]

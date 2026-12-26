@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import plistlib
 import tempfile
 import threading
@@ -16,6 +17,10 @@ class AppUpdaterTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.addCleanup(self.temporary.cleanup)
+
+        skills = patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []})
+        skills.start()
+        self.addCleanup(skills.stop)
 
     def bundle(self, name, identifier, version):
         bundle = self.root / (name + ".app")
@@ -149,6 +154,208 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(output.getvalue())["ok"])
         update.assert_not_called()
+
+    def test_skill_catalog_and_find_are_read_only(self):
+        skill = self.root / ".codex/skills/scientific-visualization"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: scientific-visualization\ndescription: Draw thesis figures.\n---\n"
+            "Full instructions should only be read after selection.\n"
+        )
+        config = self.root / ".config/update-apps/skill-sources.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"version": 1, "sources": [{
+            "name": "scientific-visualization", "repo": "example/skills",
+            "path": "skills/scientific-visualization", "ref": "HEAD",
+            "description": "Draw thesis figures", "triggers": ["графики диссертации"],
+        }]}))
+
+        def run(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(app.main(["--json", "skills", *args]), 0)
+            return json.loads(out.getvalue())["data"]
+
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app, "HOME_DIR", self.root), \
+                patch.object(app, "discover") as discover, patch.object(app, "update_lock") as lock:
+            catalog = run("catalog")
+            search = run("find", "графики", "диссертации")
+            discover.assert_not_called()
+            lock.assert_not_called()
+        self.assertTrue(any(entry["name"] == skill.name for entry in catalog["entries"]))
+        self.assertEqual([item["name"] for item in search["matches"]], [skill.name])
+        self.assertNotIn("Full instructions", json.dumps(search))
+
+    def test_skill_inventory_does_not_require_app_store_discovery(self):
+        output = io.StringIO()
+        data = {"counts": {"entries": 1, "roots": 1}, "skills": [], "broken": [], "untracked": []}
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.skill_updates, "manage", return_value=data), patch.object(app, "discover") as discover, contextlib.redirect_stdout(output):
+            code = app.main(["--json", "skills", "list"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["data"]["kind"], "skills")
+        discover.assert_not_called()
+
+    def test_broken_skill_links_report_partial_completion(self):
+        output = io.StringIO()
+        data = {"counts": {"entries": 0, "roots": 1}, "results": [], "broken": [{"path": "/missing"}], "untracked": []}
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), patch.object(app, "HOME_DIR", self.root), patch.object(app.skill_updates, "manage", return_value=data), contextlib.redirect_stdout(output):
+            code = app.main(["--json", "skills", "update"])
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(output.getvalue())["ok"])
+
+    def test_unified_update_includes_skill_sources_once(self):
+        with patch.object(app, "discover", return_value={"apps": []}), patch.object(app, "execute", return_value=0), patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []}) as manage:
+            result = app.update({"apps": []})
+        manage.assert_called_once_with("update", app.HOME_DIR, verbose=False)
+        self.assertEqual(result["results"][-1]["name"], "agent-skills")
+
+    def test_unified_output_shows_skill_source_failure_reason(self):
+        data = {"results": [{"name": "agent-skills", "status": "action_required",
+                             "reason": "1 action required", "details": {"results": [
+                                 {"name": "antigravity catalog", "status": "action_required", "reason": "Cached Git object fetch failed"},
+                                 {"name": "custom", "path": "/skills/custom", "status": "action_required", "reason": "Customized skill preserved"},
+                             ]}}]}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            app.human_output(data)
+        self.assertIn("antigravity catalog — Cached Git object fetch failed", output.getvalue())
+        self.assertIn("Skills · 1 — Customized skill preserved", output.getvalue())
+        self.assertNotIn("/skills/custom", output.getvalue())
+
+    def test_chartli_uses_one_scale_for_counts_and_keeps_only_bar_rows(self):
+        result = Mock(returncode=0, stdout="Chartli banner\n\nFormulae |████| 8\nCasks    |█   | 2\n")
+        with patch.object(app.subprocess, "run", return_value=result) as run:
+            bars = app.chartli_bars("/bin/chartli", {"Formulae": 8, "Casks": 2}, 80)
+        self.assertEqual(run.call_args.kwargs["input"], "0 0\n8 8\n8 2\n")
+        self.assertEqual(run.call_args.args[0][0], "/bin/chartli")
+        self.assertEqual(bars[0][1].strip(), "████")
+        self.assertEqual(bars[1][1].strip(), "█")
+        self.assertEqual([row[2] for row in bars], ["8", "2"])
+
+    def test_chart_summaries_use_confirmed_pending_counts_and_skill_exceptions(self):
+        data = {"checks": [
+            {"source": "homebrew", "outdated": {"formulae": [{}], "casks": [{}, {}]}},
+            {"source": "github", "update_available": True},
+            {"source": "fortinet", "update_available": False},
+            {"source": "homebrew-candidate", "update_available": True},
+        ], "skills": {"results": [{"status": "current"}, {"status": "action_required"}],
+                      "broken": [{"path": "/missing"}]}}
+        self.assertEqual(list(app.chart_sections(data)), [
+            ("Updates found", {"Brew formulae": 1, "Brew casks": 2, "Direct apps": 1}),
+            ("Agent skills", {"Needs review": 1, "Broken links": 1}),
+        ])
+
+    def test_chart_output_selection_preserves_plain_and_json_modes(self):
+        data = {"checks": [], "errors": [], "adoption_candidates": [], "vendor_managed": []}
+        output = io.StringIO()
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app, "discover", return_value={}), patch.object(app, "check_updates", return_value=data), patch.object(app, "check_panel") as chart, contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["check"]), 0)
+            self.assertEqual(app.main(["check", "--plain"]), 0)
+            self.assertEqual(app.main(["check", "--json"]), 0)
+        chart.assert_called_once_with(data)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1]), {"ok": True, "data": data})
+
+    def test_compact_check_reports_provider_failures_without_a_success_claim(self):
+        data = {"checks": [], "adoption_candidates": [], "vendor_managed": [],
+                "errors": [{"source": "homebrew", "error": "Unavailable"},
+                           {"source": "agent-skills", "error": "1 action required"}],
+                "skills": {"results": [{"name": "antigravity catalog", "status": "action_required",
+                                        "reason": "Source unavailable"}]}}
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with contextlib.redirect_stdout(output), patch.dict(app.os.environ, {"TERM": "xterm", "NO_COLOR": "1"}):
+            self.assertTrue(app.check_panel(data))
+            app.human_output(data, compact=True)
+        text = output.getvalue()
+        self.assertIn("homebrew check failed — Unavailable", text)
+        self.assertIn("antigravity catalog — Source unavailable", text)
+        self.assertNotIn("1 to review", text)
+        self.assertNotIn("Managed apps up to date", text)
+        self.assertNotIn("1 action required", text)
+
+    def test_skill_panel_separates_protected_edits_from_provider_and_broken_links(self):
+        reason = "Upstream changed, local edits kept. Merge needed."
+        results = [{"name": str(i), "path": f"/private/skills/{i}", "status": "action_required",
+                    "reason": reason} for i in range(58)]
+        results.append({"name": "gstack", "status": "action_required", "reason": "Broken instruction links"})
+        data = {"results": results, "broken": [{"path": "/a/qa"}, {"path": "/b/qa"}]}
+        report = app.ui.Report()
+        app.skill_panel(report, data)
+        self.assertIn("Skills · 58 — " + reason, report.review)
+        self.assertIn("gstack — Broken instruction links", report.review)
+        self.assertIn("Skills · 2 broken links · qa", report.review)
+        self.assertEqual(len(report.review), 3)
+        self.assertNotIn("Managed skills up to date", report.done)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            app.human_output({"results": [{"name": "agent-skills", "status": "action_required", "details": data}]})
+        self.assertEqual(output.getvalue().count(reason), 1)
+        self.assertNotIn("/private/", output.getvalue())
+
+    def test_plain_check_distinguishes_skill_review_from_provider_failure(self):
+        skills = {"results": [{"name": "catalog", "status": "action_required", "reason": "Source unavailable"}]}
+        summary = app.skill_updates.summary(skills)
+        data = {"checks": [], "adoption_candidates": [], "vendor_managed": [], "skills": skills,
+                "errors": [{"source": "homebrew", "error": "Inventory unavailable"},
+                           {"source": "agent-skills", "error": summary}]}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            app.human_output(data, detailed=True)
+        text = output.getvalue()
+        self.assertEqual(text.count(summary), 1)
+        self.assertIn("Agent skills: " + summary, text)
+        self.assertIn("catalog — Source unavailable", text)
+        self.assertIn("Inventory unavailable", text)
+
+    def test_conflict_identifies_skill_and_file_without_expanding_private_path(self):
+        data = {"results": [{"status": "action_required", "name": "airflow", "path": "/private/skills/airflow",
+                             "reason": "Merge conflict in SKILL.md. Local copy kept."}]}
+        warnings = list(app.skill_warnings(data))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("airflow", warnings[0])
+        self.assertIn("SKILL.md", warnings[0])
+        self.assertNotIn("/private", warnings[0])
+
+    def test_skill_review_groups_repeat_reasons_and_keeps_details_available(self):
+        data = {"counts": {"entries": 2, "roots": 1}, "broken": [{"path": "/broken"}],
+                "results": [{"name": name, "path": f"/skills/{name}", "status": "action_required",
+                             "reason": "Local edits"} for name in ("one", "two")]}
+        output = io.StringIO()
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.skill_updates, "manage", return_value=data) as manage, contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["skills", "check"]), 2)
+            self.assertIn("2 — Local edits", output.getvalue())
+            self.assertNotIn("/skills/one", output.getvalue())
+            output.seek(0)
+            output.truncate()
+            self.assertEqual(app.main(["skills", "check", "--verbose"]), 2)
+        manage.assert_called_with("check", app.HOME_DIR, verbose=True)
+        self.assertIn("/skills/one", output.getvalue())
+        self.assertIn("/broken", output.getvalue())
+
+    def test_current_terminal_check_shows_panel_without_empty_charts_or_current_versions(self):
+        data = {"checks": [{"source": "github", "name": "DuoBar", "installed": "1.4.1",
+                            "latest": "1.4.1", "update_available": False}],
+                "errors": [], "skills": {"results": [{"status": "current"}]}}
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with contextlib.redirect_stdout(output), patch.dict(app.os.environ, {"TERM": "xterm", "NO_COLOR": "1"}), patch.object(app, "chartli_bars") as bars:
+            self.assertTrue(app.check_panel(data))
+            app.human_output(data, compact=True)
+        bars.assert_not_called()
+        self.assertIn("Managed apps up to date", output.getvalue())
+        self.assertIn("Managed skills up to date", output.getvalue())
+        self.assertNotIn("DuoBar", output.getvalue())
+
+    def test_missing_or_failed_chartli_leaves_update_details_visible(self):
+        data = {"kind": "skills", "counts": {"entries": 1, "roots": 1},
+                "results": [{"name": "example", "status": "action_required", "reason": "Source needs review"}]}
+        for executable in (None, "/bin/chartli"):
+            with self.subTest(executable=executable):
+                output = io.StringIO()
+                output.isatty = lambda: True
+                with patch.object(app.sys, "platform", "darwin"), patch.dict(app.os.environ, {"TERM": "xterm"}), patch.object(app.skill_updates, "manage", return_value=data), patch.object(app.shutil, "which", return_value=executable), patch.object(app.subprocess, "run", side_effect=OSError("Chartli could not launch")), contextlib.redirect_stdout(output):
+                    self.assertEqual(app.main(["skills", "check"]), 2)
+                self.assertIn("Needs review: example", output.getvalue())
 
     def test_duobar_process_checks_and_quit_only_target_the_updating_user(self):
         with patch.object(app.os, "geteuid", return_value=501), patch.object(app.subprocess, "run") as run:

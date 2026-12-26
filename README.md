@@ -7,6 +7,7 @@ selected developer sources.
 update-apps check    # See available updates
 update-apps          # Run supported updates
 update-apps list     # See which updater manages each app
+update-apps skills check   # Preview agent skill updates across IDEs
 ```
 
 `update-apps` is an independent orchestrator. It calls **Homebrew** and **MAS**;
@@ -17,7 +18,7 @@ candidates, vendor-installer steps, and unsupported apps are reported separately
 ## Terminal preview
 
 `update-apps check` groups pending updates by source. Failures and manual steps
-appear first. When everything is current, the app check takes just two lines.
+appear first. The summary also covers managed agent skills.
 
 ```text
   update-apps  /  Check  ────────────────────────────────
@@ -112,6 +113,124 @@ The mapping includes tools such as Stats, Mos, Chrome, Edge, Obsidian, Cursor,
 JetBrains Toolbox, and others. It preserves existing Homebrew pins, tap trust,
 and selected stable/beta casks.
 
+### Agent skills across IDEs
+
+```sh
+update-apps skills list     # Inventory roots, shared copies and broken links
+update-apps skills check    # Preview available updates; install nothing
+update-apps skills update   # Update supported sources without app upgrades
+update-apps skills catalog  # Report shared directories and name conflicts
+update-apps skills find thesis figures  # Show up to three relevant skills
+```
+
+The ordinary `update-apps` command also updates supported skill sources. Skills
+have a separate module and can be checked even if MAS is unavailable.
+
+Registered **gstack** installations use their canonical Git source, native safe
+fast-forward helper, and `setup --refresh-registered`. A shared source is updated
+once, then the registered IDE copies and their versions are verified. A removed
+IDE whose entire host directory disappeared is ignored. Broken links to active
+gstack renders trigger a native refresh. When gstack retires a command such
+as `/qa`, the updater archives its dangling shortcuts and obsolete generated
+sections after checking the removal list, current manifests and templates.
+It then checks the installation again. Divergent Git history and user-authored
+sections are left alone.
+
+For **Antigravity Awesome Skills** installs with an ownership manifest, the tool
+checks the latest stable GitHub release and reads its commit-pinned snapshot
+without running its installer or skill scripts. Only existing, recognized
+entries are considered. Paths that point to the same physical skills directory
+share one update decision.
+Only a verified previous version can serve as a merge base. The updater checks
+the entire skill directory against saved hashes. A manifest date alone cannot
+establish ownership. Pinned skills (`.pinned` or manifest `pinned`), unknown
+copies, and custom catalog symlinks stay in place.
+
+#### Local edits and conflicts
+
+`update-apps` and `update-apps skills update` automatically merge independent
+changes in tracked catalog and configured GitHub skills. The updater compares
+the previous release, your copy and the new release in a temporary directory.
+It preserves local files, executable permissions and independent edits within
+text files. Local edits alone count as current. `skills check` previews a merge
+without installing it. Catalog receipts in `skills-customized.json` record the
+local and upstream fingerprints separately.
+
+When both sides change the same lines differently, one side deletes a file
+the other edits, or the baseline cannot be verified, the entire skill stays
+in place. Other skills continue updating. Use `update-apps skills check --verbose`
+to identify the affected path. Source failures, unsafe links and recovery
+problems still appear in the report.
+
+Successful replacements retain recovery copies under
+`~/.local/state/update-apps/skill-backups/`; baseline hashes and crash recovery
+journals are stored beside them in `skills-state.json` and `skill-recovery.json`.
+If a replacement is interrupted mid-move, the next `skills update` recovers or
+flags conflicting targets without overwriting custom edits. Shared IDE skill
+directories are recorded at their physical path for recovery. Immutable source
+snapshots are cached under `~/Library/Caches/update-apps/skills/`. No tokens or
+skill contents are uploaded. First checks can take longer while source snapshots
+are fetched. `update-apps` and `update-apps skills update` automatically remove
+obsolete catalog snapshots after checking which ones are still needed. The
+current release, historical baselines used by active manifests or reviewed local
+changes, and rollback copies are retained. Cleanup waits for concurrent catalog
+checks. During an update, the tool can recover a missing history record from
+the official catalog repository and defer cleanup if it cannot verify the
+required baseline.
+
+#### Selected GitHub skills
+
+Add the skills you want to manage to `~/.config/update-apps/skill-sources.json`.
+Each entry identifies one directory from a public GitHub repository.
+
+```json
+{
+  "version": 1,
+  "sources": [
+    {
+      "name": "scientific-visualization",
+      "repo": "K-Dense-AI/scientific-agent-skills",
+      "path": "skills/scientific-visualization",
+      "ref": "HEAD",
+      "description": "Prepare figures for a thesis or research paper.",
+      "triggers": ["thesis figures", "графики диссертации"]
+    }
+  ]
+}
+```
+
+Use `"track": "latest-release"` in place of `ref` to follow published stable
+GitHub releases. `"ref": "HEAD"` follows the repository's default branch, and
+a commit SHA keeps the skill pinned. A missing release leaves the installed
+skill intact and is reported for review.
+
+`skills check` previews changes. `skills update` and the unified updater resolve
+the configured source to a commit and verify the files before updating the
+canonical copy in Codex's user skills directory. Claude Code, Antigravity, and
+Antigravity IDE share that copy. The previous verified source is stored under
+`~/.local/state/update-apps/github-skill-bases/` for future merges. The updater
+recreates missing aliases and backs up dangling aliases to the same tracked
+skill inside your home directory before relinking. Working links to another
+copy and conflicting directories stay untouched.
+Skill files are available for the IDE to use when the skill is invoked.
+
+`skills catalog --json` reports physical directories, shared links, identical
+copies and same-name conflicts. `skills find` searches installed names and
+frontmatter descriptions alongside configured triggers. It expands common
+Russian and English terms locally and returns at most three short matches.
+Agents can then open the relevant skill and the reference material needed for
+the task. The
+[`update-apps-catalog` skill](skills/update-apps-catalog/SKILL.md) exposes that
+lookup to IDEs that support Agent Skills.
+
+The inventory covers existing user skill roots for Codex, Claude Code, Cursor,
+Copilot, Gemini/Antigravity, OpenCode, and Codeium/Windsurf. Unsupported custom
+adapters, missing Lazyweb sources, host-owned bundled skills, and plugin caches
+remain with their original owners. A readable local file is not proof that a
+running IDE has loaded it: reload IDE sessions after updates. `--json` includes
+per-source and per-path results; `action_required` or broken links prevent a
+claim that everything is current.
+
 ### Developer-specific utilities
 
 **DuoBar:** a newer stable release must have a published SHA-256, the correct
@@ -185,7 +304,7 @@ Progress and package-manager output go to stderr. Exit codes:
 Vendor-managed exclusions are always listed; exit `0` does not mean those apps
 were updated. The CLI stores no credentials. MAS uses the existing App Store
 account; package managers and vendor installers manage their own authentication.
-Public GitHub checks are unauthenticated and subject to GitHub's rate limit.
+Skill checks can use a signed-in GitHub CLI if the public API quota is exhausted.
 Check-only commands may refresh metadata or caches but do not install updates.
 
 ## Inventory performance
@@ -218,7 +337,7 @@ machine and installed apps. The benchmark excludes downloads and installs.
 make test
 ```
 
-Tests use temporary app fixtures and mocked network/package-manager calls. They
+Tests use temporary app and skill fixtures and mocked network/package-manager calls. They
 do not install real updates. CI tests Python 3.11 and 3.13 on macOS and Linux;
 Linux supports the test suite, help, and dependency diagnostics, not app management.
 

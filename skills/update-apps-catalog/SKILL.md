@@ -1,0 +1,16 @@
+---
+name: update-apps-catalog
+description: Find a relevant installed workflow in the local update-apps catalog when several skills overlap or no matching skill is apparent.
+---
+
+# Find an installed workflow
+
+Use an explicitly requested skill or a clear installed match directly. Otherwise
+run `update-apps --json skills find` with a few terms for the task and project.
+The list contains short descriptions and the path of each uniquely installed
+match.
+
+Pick the best match for the requested task. Read its `SKILL.md` and the
+specific references needed for the task. A match with an ambiguous installation
+requires an exact local path before use. If none fits, continue without a skill.
+The lookup is read-only and does not authorize installation or updates.

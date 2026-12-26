@@ -30,3 +30,10 @@ jobs:
           python -m pip install --no-deps .
           update-apps --version
           update-apps --help
+      - name: Verify standalone installation outside the checkout
+        run: |
+          task_install_dir="$(mktemp -d)"
+          make install-local BIN_DIR="$task_install_dir/bin"
+          cd "$task_install_dir"
+          PYTHONPATH= "$task_install_dir/bin/update-apps" --version
+          PYTHONPATH= "$task_install_dir/bin/update-apps" --help

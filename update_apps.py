@@ -21,9 +21,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import skill_index
+import skill_sources
+import skill_updates
 import update_apps_ui as ui
+from update_apps_ui import chartli_bars
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOME_DIR = Path.home()
 APP_DIRS = (Path("/Applications"), HOME_DIR / "Applications")
 FORTI_URL = "https://links.fortinet.com/forticlient/mac/vpnagent"
@@ -223,7 +227,7 @@ def forti_status(app):
             "note": "Official VPN-only channel; unknown lower build numbers require review."}
 
 
-def check_updates(inventory):
+def check_updates(inventory, *, verbose=False):
     checks, errors = [], []
     for source, command in (
         ("homebrew", ["brew", "outdated", "--json=v2", "--greedy"]),
@@ -252,7 +256,10 @@ def check_updates(inventory):
                 checks.append({"source": "homebrew-candidate", **future.result()})
             except Exception as error:
                 errors.append({"source": app["name"], "error": str(error)})
-    return {"counts": inventory["counts"], "checks": checks, "errors": errors,
+    skills = skill_updates.manage("check", HOME_DIR, verbose=verbose)
+    if skill_updates.needs_attention(skills):
+        errors.append({"source": "agent-skills", "error": skill_updates.summary(skills)})
+    return {"counts": inventory["counts"], "checks": checks, "errors": errors, "skills": skills,
             "adoption_candidates": candidates,
             "vendor_managed": [app for app in inventory["apps"] if app["source"] in ("vendor", "macos", "app-store-ios")]}
 
@@ -403,7 +410,7 @@ def vendor_update(app):
             "installer_directory": str(root), "settings_backup": str(root / "settings-backup")}
 
 
-def update(inventory):
+def update(inventory, *, verbose=False):
     results = []
     if execute(["brew", "update"]) != 0:
         return {"results": [], "errors": ["Homebrew metadata update failed; no app updates attempted"]}
@@ -428,6 +435,12 @@ def update(inventory):
             results.append(result)
         except Exception as error:
             results.append({"name": app["name"], "status": "failed", "reason": str(error)})
+    try:
+        skills = skill_updates.manage("update", HOME_DIR, verbose=verbose)
+        results.append({"name": "agent-skills", "status": "action_required" if skill_updates.needs_attention(skills) else "completed",
+                        "reason": skill_updates.summary(skills), "details": skills})
+    except Exception as error:
+        results.append({"name": "agent-skills", "status": "failed", "reason": str(error)})
     return {"results": results, "vendor_managed": [app for app in inventory["apps"] if app["source"] in ("vendor", "macos", "app-store-ios")]}
 
 
@@ -440,8 +453,186 @@ def doctor():
             "ready": sys.platform == "darwin" and all(tools.values())}
 
 
-def human_output(data):
-    if "apps" in data:
+def chart_sections(data):
+    if "checks" in data:
+        counts = {}
+        direct = []
+        for item in data["checks"]:
+            if item["source"] == "homebrew":
+                counts["Brew formulae"] = len(item["outdated"].get("formulae", []))
+                counts["Brew casks"] = len(item["outdated"].get("casks", []))
+            elif item["source"] == "app-store":
+                counts["App Store"] = len(item["outdated"])
+            elif item["source"] in ("github", "fortinet"):
+                direct.append(bool(item.get("update_available")))
+        if direct:
+            counts["Direct apps"] = sum(direct)
+        if counts:
+            yield "Updates found", counts
+    elif data.get("kind") != "skills" and data.get("results"):
+        results = collections.Counter(item["status"] for item in data["results"])
+        yield "Update results", {label: results[status] for status, label in (
+            ("updated", "Updated"), ("repaired", "Repaired"), ("completed", "Completed"),
+            ("current", "Current"), ("adopted", "Registered"),
+            ("action_required", "Needs review"), ("failed", "Failed"),
+        ) if results[status]}
+
+    skills = data if data.get("kind") == "skills" else data.get("skills")
+    if skills is None:
+        skills = next((item.get("details") for item in data.get("results", [])
+                       if item["name"] == "agent-skills"), None)
+    if skills is not None and "results" in skills:
+        statuses = collections.Counter(item["status"] for item in skills["results"])
+        counts = {label: statuses[status] for status, label in (
+            ("update_available", "Updates available"), ("updated", "Updated"),
+            ("action_required", "Needs review"),
+        ) if statuses[status]}
+        if skills.get("broken"):
+            counts["Broken links"] = len(skills["broken"])
+        if counts:
+            yield "Agent skills", counts
+
+
+def chart_output(data):
+    if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    executable = shutil.which("chartli")
+    if not executable:
+        return False
+    columns = shutil.get_terminal_size().columns
+    color = "NO_COLOR" not in os.environ
+    rendered = False
+    for title, counts in chart_sections(data):
+        if not counts:
+            continue
+        rows = chartli_bars(executable, counts, columns)
+        if not rows:
+            continue
+        print("\n  " + (f"\033[1m{title}\033[0m" if color else title))
+        for label, bar, value in rows:
+            shade = "33" if label.strip() in ("Needs review", "Failed", "Broken links") else "36"
+            styled = f"\033[{shade}m{bar}\033[0m" if color else bar
+            print(f"  {label}  │{styled}│ {value}")
+        rendered = True
+    if rendered:
+        print()
+    return rendered
+
+
+def skill_check_counts(sections):
+    counts = sections.get("Agent skills", {})
+    labels = {"Updates available": "available", "Needs review": "to review",
+              "Broken links": "broken link" if counts.get("Broken links") == 1 else "broken links"}
+    return " · ".join(f"{count} {labels[label]}" for label, count in counts.items() if label in labels)
+
+
+def skill_warnings(skills):
+    # A source failure is one diagnosis, not another individual skill to merge.
+    grouped = collections.defaultdict(list)
+    for item in skills.get("results", []):
+        if item.get("status") not in ("action_required", "failed"):
+            continue
+        reason = item.get("reason") or "Source needs review"
+        if item.get("path"):
+            grouped[reason].append(item["name"])
+            continue
+        timeout = re.search(r"timed out after (\d+) seconds$", reason)
+        if timeout and reason.startswith("Command "):
+            reason = f"Check timed out after {timeout[1]}s"
+        elif "RPC failed" in reason and "unexpected disconnect" in reason:
+            reason = "Git download interrupted. Retry the check."
+        elif reason.startswith("<urlopen error EOF occurred in violation of protocol"):
+            reason = "Secure connection closed unexpectedly"
+        yield item["name"] + " — " + reason
+    for reason, entries in sorted(grouped.items(), key=lambda item: -len(item[1])):
+        sample = " · " + ", ".join(entries) if len(entries) <= 3 else ""
+        yield f"Skills · {len(entries)} — {reason}{sample}"
+    broken = skills.get("broken", [])
+    if broken:
+        names = sorted({Path(item["path"]).name for item in broken if item.get("path")})
+        sample = " · " + ", ".join(names) if 0 < len(names) <= 3 else ""
+        yield f"Skills · {len(broken)} broken link{'s' if len(broken) != 1 else ''}{sample}"
+
+
+def skill_panel(report, skills):
+    counts = collections.Counter(item["status"] for item in skills.get("results", []))
+    review = list(skill_warnings(skills))
+    report.review.extend(review)
+    if skills.get("broken") or any(row.get("path") and row["status"] == "action_required"
+                                   for row in skills.get("results", [])):
+        report.notes.append("Skill details · update-apps skills check --verbose")
+    if counts["update_available"]:
+        names = [row["name"] for row in skills.get("results", [])
+                 if row["status"] == "update_available" and row.get("name")]
+        sample = " · " + ", ".join(names) if 0 < len(names) <= 3 else ""
+        report.available.append(f'Skills · {counts["update_available"]} available' + sample)
+    if counts["updated"]:
+        report.done.append(f'Skills · {counts["updated"]} updated')
+    elif not review and not counts["update_available"] and counts["current"]:
+        report.done.append("Managed skills up to date")
+
+
+def check_panel(data):
+    # Keep provider details and their aggregate errors from appearing twice.
+    report = ui.Report()
+    view = dict(data)
+    if "skills" in data:
+        skill_panel(report, data["skills"])
+    if "results" in data:
+        view["results"] = []
+        for row in data["results"]:
+            if row["name"] == "agent-skills" and "details" in row:
+                skill_panel(report, row["details"])
+            else:
+                view["results"].append(row)
+    if "skills" in data:
+        view["errors"] = [err for err in data.get("errors", [])
+                          if not isinstance(err, dict) or err.get("source") != "agent-skills"]
+    return report.show(view)
+
+
+def human_output(data, compact=False, detailed=False):
+    if compact:
+        return
+    if data.get("kind") == "skill-catalog":
+        if "matches" in data:
+            for skill in data["matches"]:
+                ui.plain_line(skill["name"] + (" — " + skill["description"] if skill.get("description") else ""))
+            if not data["matches"]:
+                ui.plain_line("No matching skills")
+        else:
+            ui.plain_line(f'Skills catalog · {len(data.get("entries", []))} directories · '
+                  f'{len(data.get("duplicates", []))} duplicate groups · '
+                  f'{len(data.get("conflicts", []))} names to review')
+            if detailed:
+                for conflict in data.get("conflicts", []):
+                    ui.plain_line("Same name, different contents: " + conflict["name"])
+        return
+    if data.get("kind") == "skills":
+        ui.plain_line("Agent skills: " + skill_updates.summary(data))
+        show_paths = detailed or "skills" in data
+        if show_paths:
+            ui.plain_line("{} entries across {} roots".format(data["counts"]["entries"], data["counts"]["roots"]))
+            for item in data.get("skills", []):
+                ui.plain_line("{}: {} ({})".format(item["name"], item["path"], item["source"]))
+        reviews = []
+        for item in data.get("results", []):
+            if item.get("status") == "action_required":
+                if show_paths or not item.get("path"):
+                    ui.plain_line("Needs review: {} — {}".format(item.get("path", item["name"]), item["reason"]))
+                else:
+                    reviews.append(item)
+        if show_paths:
+            for item in data.get("broken", []):
+                ui.plain_line("Broken skill: " + item["path"])
+            if data.get("note"):
+                ui.plain_line(data["note"])
+        else:
+            for warning in skill_warnings({"results": reviews, "broken": data.get("broken", [])}):
+                ui.plain_line("  " + warning)
+            if reviews or data.get("broken"):
+                ui.plain_line("Use update-apps skills check --verbose for paths.")
+    elif "apps" in data:
         for app in data["apps"]:
             ui.plain_line("{:<25} {:<17} {:<21} {}".format(app["name"], app["version"], app["source"], app["updater"]))
         print()
@@ -469,13 +660,23 @@ def human_output(data):
                         installed = ", ".join(installed)
                     ui.plain_line("  {}: {} -> {}".format(name, installed, latest))
         for error in data["errors"]:
-            ui.plain_line("Check failed: " + json.dumps(error))
+            if error["source"] != "agent-skills" or "skills" not in data:
+                ui.plain_line(f'{error["source"]} check failed — {error["error"]}')
         print()
         ui.plain_line("{} Homebrew adoption candidates; {} apps use their vendor's own updater.".format(len(data["adoption_candidates"]), len(data["vendor_managed"])))
         ui.plain_line("Use update-apps list for exact coverage. Checks never install updates.")
+        if "skills" in data:
+            sections = dict(chart_sections(data))
+            skills = skill_updates.summary(data["skills"]) if detailed else skill_check_counts(sections) or "current"
+            ui.plain_line("Agent skills: " + skills)
+            for warning in skill_warnings(data["skills"]):
+                ui.plain_line("  " + warning)
     elif "results" in data:
         for item in data["results"]:
             ui.plain_line("{}: {}{}".format(item["name"], item["status"], " — " + item["reason"] if item.get("reason") else ""))
+            if item["name"] == "agent-skills":
+                for warning in skill_warnings(item.get("details", {})):
+                    ui.plain_line("  " + warning)
         if data.get("vendor_managed"):
             ui.plain_line("Vendor-managed apps not updated: " + ", ".join(app["name"] for app in data["vendor_managed"]))
         for error in data.get("errors", []):
@@ -488,11 +689,13 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     plain = "--plain" in argv
-    argv = [arg for arg in argv if arg not in ("--json", "--plain")]
+    verbose = "--verbose" in argv
+    argv = [arg for arg in argv if arg not in ("--json", "--plain", "--verbose")]
     parser = argparse.ArgumentParser(prog="update-apps", description="Update installed macOS tools through MAS, Homebrew and verified vendor sources. With no subcommand, update all supported tools.")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--json", action="store_true", help="Emit a stable JSON envelope (also accepted after subcommands)")
     parser.add_argument("--plain", action="store_true", help="Show full details without charts")
+    parser.add_argument("--verbose", action="store_true", help="Show detailed results and skill provider logs")
     subs = parser.add_subparsers(dest="command")
     subs.add_parser("doctor", help="Check required tools and explain authentication")
     subs.add_parser("list", help="List installed apps, identities and updater coverage")
@@ -506,8 +709,16 @@ def main(argv=None):
     adopt.add_argument("--dry-run", action="store_true", help="Preview adoption without changing package registrations")
     request = subs.add_parser("request", help="Read a public GitHub or Homebrew JSON endpoint")
     request.add_argument("url")
+    skills = subs.add_parser("skills", help="Inspect or update agent skills across IDEs")
+    skills.add_argument("action", nargs="?", choices=("list", "check", "update", "catalog", "find"), default="check")
+    skills.add_argument("query", nargs="*", help="Search terms for skills find")
     try:
         args = parser.parse_args(argv)
+        if args.command == "skills":
+            if args.action == "find" and not " ".join(args.query).strip():
+                parser.error("skills find requires a search query")
+            if args.action != "find" and args.query:
+                parser.error("search terms are only accepted by skills find")
     except SystemExit as error:
         if error.code and as_json:
             print(json.dumps({"ok": False, "error": {"type": "ArgumentError", "message": "Invalid arguments; run update-apps --help"}}))
@@ -516,12 +727,23 @@ def main(argv=None):
     try:
         command = args.command or "update"
         read_only = command in ("doctor", "request", "list", "resolve", "check") or getattr(args, "dry_run", False)
+        read_only = read_only or (command == "skills" and args.action != "update")
         if command not in ("doctor", "request") and sys.platform != "darwin":
             raise RuntimeError("App management requires macOS; --help and doctor work on other platforms")
         if not read_only and os.geteuid() == 0:
             raise RuntimeError("Run update-apps as your normal user; package managers request administrator access when needed")
         if command == "doctor":
             data = doctor()
+        elif command == "skills" and args.action in ("catalog", "find"):
+            query = " ".join(args.query) if args.action == "find" else None
+            data = {"kind": "skill-catalog", **skill_index.catalog(
+                HOME_DIR, skill_updates.inventory(HOME_DIR), skill_sources.load_sources(HOME_DIR), query=query,
+            )}
+        elif command == "skills":
+            with contextlib.nullcontext() if read_only else update_lock():
+                data = {"kind": "skills", **skill_updates.manage(args.action, HOME_DIR, verbose=verbose)}
+                if skill_updates.needs_attention(data):
+                    data["errors"] = ["Some skill sources or links require review; see results"]
         elif command == "request":
             parsed = urllib.parse.urlparse(args.url)
             if parsed.scheme != "https" or parsed.hostname not in ("api.github.com", "formulae.brew.sh") or parsed.username or parsed.password:
@@ -549,17 +771,25 @@ def main(argv=None):
                     data = {"results": [safe_adopt(app, args.dry_run) for app in candidates]}
             elif command == "check" or getattr(args, "dry_run", False):
                 with ui.checking(not (as_json or plain)):
-                    data = check_updates(inventory)
+                    data = check_updates(inventory, verbose=verbose)
             else:
                 with update_lock():
-                    data = update(inventory)
+                    data = update(inventory, verbose=verbose)
         incomplete = bool(data.get("errors")) or any(item.get("status") in ("failed", "action_required") for item in data.get("results", []))
         if "ready" in data and not data["ready"]:
             incomplete = True
         if as_json:
-            print(json.dumps({"ok": not incomplete, "data": data}))
-        elif plain or command not in ("check", "update", "list") or not ui.Report().show(data):
-            human_output(data)
+            lookup = data.get("kind") == "skill-catalog" and "matches" in data
+            print(json.dumps({"ok": not incomplete, "data": data}, ensure_ascii=not lookup,
+                             separators=(",", ":") if lookup else None))
+        else:
+            compact = False
+            if not plain:
+                if command in ("check", "update", "list") and not verbose:
+                    compact = check_panel(data)
+                elif verbose and command in ("update", "skills"):
+                    chart_output(data)
+            human_output(data, compact=compact, detailed=plain or verbose)
         return 2 if incomplete else 0
     except Exception as error:
         if as_json:
