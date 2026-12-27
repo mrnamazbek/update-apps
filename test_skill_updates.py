@@ -664,6 +664,40 @@ class SkillUpdatesTests(unittest.TestCase):
                 "installations": [{"host": "cursor", "installation": str(installed)},
                                   {"host": "copilot", "installation": str(second)}]}
 
+    def test_gstack_refresh_probes_only_the_matching_installed_browser(self):
+        status = self.gstack_fixture(drift=True)
+        source = Path(status["source"])
+        manifest = source / "node_modules/playwright-core/browsers.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"browsers": [
+            {"name": "chromium", "revision": "123"},
+            {"name": "chromium-headless-shell", "revision": "456"},
+        ]}))
+        cache = self.home / "Library/Caches/ms-playwright/chromium_headless_shell-456"
+        browser = cache / "chrome-headless-shell-mac-arm64/chrome-headless-shell"
+        browser.parent.mkdir(parents=True)
+        browser.touch(mode=0o700)
+        (cache / "INSTALLATION_COMPLETE").touch()
+        for item in status["installations"]:
+            (Path(item["installation"]) / "VERSION").write_text("1.0")
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", "darwin"), \
+                patch.object(os, "uname", return_value=Mock(machine="arm64")), \
+                patch.object(skills.subprocess, "run", return_value=Mock(returncode=0, stdout="", stderr="")) as process:
+            skills.refresh_gstack(status, home=self.home)
+            setup, verify = process.call_args_list
+            self.assertEqual(setup.args[0], [str(source / "setup"), "--refresh-registered"])
+            self.assertEqual(setup.kwargs["env"]["GSTACK_CHROMIUM_PATH"], str(browser))
+            self.assertEqual(setup.kwargs["env"]["GSTACK_SKIP_FONTS"], "1")
+            self.assertNotIn("GSTACK_CHROMIUM_PATH", verify.kwargs["env"])
+            self.assertNotIn("GSTACK_CHROMIUM_PATH", os.environ)
+            with patch.dict(os.environ, {"GSTACK_SKIP_PLAYWRIGHT": "1"}):
+                self.assertIsNone(skills.gstack_chromium(source, self.home))
+            browser.rename(browser.with_suffix(".old"))
+            browser.symlink_to(browser.with_suffix(".old"))
+            self.assertIsNone(skills.gstack_chromium(source, self.home))
+            manifest.write_text("not JSON")
+            self.assertIsNone(skills.gstack_chromium(source, self.home))
+
     def test_current_gstack_verifies_status_without_refreshing(self):
         status = self.gstack_fixture()
         with patch.object(skills, "run", return_value="") as run:

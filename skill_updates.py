@@ -34,8 +34,10 @@ CATALOG = "sickn33/antigravity-awesome-skills"  # Identifier in existing histori
 CATALOG_UPSTREAM = "sickn33/agentic-awesome-skills"
 
 
-def run(command, timeout=180, *, verbose=False, capture_stdout=False):
+def run(command, timeout=180, *, verbose=False, capture_stdout=False, extra_env=None):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if extra_env:
+        env.update(extra_env)
     if verbose:
         print("Skills: " + " ".join(map(str, command)), file=sys.stderr, flush=True)
     # gstack writes the affected hosts to stdout and only a pointer to stderr.
@@ -817,6 +819,33 @@ def verify_gstack(status, home, result, verbose):
     return result
 
 
+def gstack_chromium(source, home):
+    """Let setup probe an existing Playwright shell without bootstrapping browsers."""
+    if (sys.platform != "darwin" or os.environ.get("GSTACK_SKIP_PLAYWRIGHT") == "1"
+            or os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.environ.get("GSTACK_CHROMIUM_PATH")):
+        return None
+    arch = {"arm64": "arm64", "x86_64": "x64"}.get(os.uname().machine)
+    if not arch:
+        return None
+    manifest = source / "node_modules/playwright-core/browsers.json"
+    try:
+        if not manifest.is_file() or manifest.stat().st_size > 1024 * 1024:
+            return None
+        browsers = json.loads(manifest.read_text())["browsers"]
+        revision, = [item["revision"] for item in browsers if item["name"] == "chromium-headless-shell"]
+        if not re.fullmatch(r"[0-9]{1,10}", revision):
+            return None
+        cache = home / "Library/Caches/ms-playwright" / ("chromium_headless_shell-" + revision)
+        binary = cache / ("chrome-headless-shell-mac-" + arch) / "chrome-headless-shell"
+        if ((cache / "INSTALLATION_COMPLETE").is_file() and binary.is_file()
+                and binary.resolve() == home.resolve() / binary.relative_to(home)
+                and os.access(binary, os.X_OK)):
+            return binary
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
 def refresh_gstack(status, *, home=None, verbose=False):
     home = Path.home() if home is None else Path(home)
     source = Path(status["source"])
@@ -837,15 +866,21 @@ def refresh_gstack(status, *, home=None, verbose=False):
         outcome = run(["bash", helper, source, status["remote_commit"]], timeout=180, verbose=verbose).split()
         if len(outcome) == 5 and outcome[0] == "rescued":
             print(f"gstack: local edits were saved in {outcome[3]}", file=sys.stderr, flush=True)
-    refresh_command = [source / "setup", "--refresh-registered", "--no-browser"]
+    refresh_command = [source / "setup", "--refresh-registered"]
+    browser = gstack_chromium(source, home)
+    env = None
+    if browser:
+        env = {"GSTACK_CHROMIUM_PATH": str(browser), "GSTACK_SKIP_FONTS": "1"}
+    else:
+        refresh_command.append("--no-browser")
     try:
-        run(refresh_command, timeout=900, verbose=verbose)
+        run(refresh_command, timeout=900, verbose=verbose, extra_env=env)
     except RuntimeError as error:
         # Setup stops before changing anything when it needs Bun but cannot
         # prompt through captured streams. Restore its actual terminal prompt.
         if verbose or "SETUP_BUN_NONINTERACTIVE:" not in str(error) or not (sys.stdin.isatty() and sys.stderr.isatty()):
             raise
-        run(refresh_command, timeout=900, verbose=True)
+        run(refresh_command, timeout=900, verbose=True, extra_env=env)
     version = (source / "VERSION").read_text().strip()
     active = [item for item in status["installations"] if not _retired_host(item)]
     for item in active:
