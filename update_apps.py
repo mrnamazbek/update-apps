@@ -598,15 +598,24 @@ def human_output(data, compact=False, detailed=False):
         if "matches" in data:
             for skill in data["matches"]:
                 ui.plain_line(skill["name"] + (" — " + skill["description"] if skill.get("description") else ""))
+                if skill.get("multiple_installations"):
+                    ui.plain_line("  Multiple copies · use --host to select an IDE")
+                elif detailed and skill.get("installed"):
+                    ui.plain_line("  " + skill["installed"])
             if not data["matches"]:
                 ui.plain_line("No matching skills")
         else:
             ui.plain_line(f'Skills catalog · {len(data.get("entries", []))} directories · '
                   f'{len(data.get("duplicates", []))} duplicate groups · '
+                  f'{len(data.get("host_variants", []))} host variants · '
                   f'{len(data.get("conflicts", []))} names to review')
             if detailed:
                 for conflict in data.get("conflicts", []):
-                    ui.plain_line("Same name, different contents: " + conflict["name"])
+                    ui.plain_line("Review · " + conflict["name"])
+                    for path in conflict["resolved"]:
+                        ui.plain_line("  " + path)
+                for variant in data.get("host_variants", []):
+                    ui.plain_line("Host variants · " + variant["name"])
         return
     if data.get("kind") == "skills":
         ui.plain_line("Agent skills: " + skill_updates.summary(data))
@@ -710,15 +719,18 @@ def main(argv=None):
     request = subs.add_parser("request", help="Read a public GitHub or Homebrew JSON endpoint")
     request.add_argument("url")
     skills = subs.add_parser("skills", help="Inspect or update agent skills across IDEs")
-    skills.add_argument("action", nargs="?", choices=("list", "check", "update", "catalog", "find"), default="check")
-    skills.add_argument("query", nargs="*", help="Search terms for skills find")
+    actions = skills.add_subparsers(dest="action")
+    skills.set_defaults(action="check", host=None)
+    for action in ("list", "check", "update", "catalog"):
+        actions.add_parser(action)
+    find = actions.add_parser("find", help="Find installed or approved skills")
+    find.add_argument("query", nargs="+", help="Search terms")
+    find.add_argument("--host", choices=sorted(skill_index.HOST_ROOTS),
+                      help="Only search skills installed in this host")
     try:
         args = parser.parse_args(argv)
-        if args.command == "skills":
-            if args.action == "find" and not " ".join(args.query).strip():
-                parser.error("skills find requires a search query")
-            if args.action != "find" and args.query:
-                parser.error("search terms are only accepted by skills find")
+        if args.command == "skills" and args.action == "find" and not " ".join(args.query).strip():
+            parser.error("skills find requires a search query")
     except SystemExit as error:
         if error.code and as_json:
             print(json.dumps({"ok": False, "error": {"type": "ArgumentError", "message": "Invalid arguments; run update-apps --help"}}))
@@ -737,7 +749,8 @@ def main(argv=None):
         elif command == "skills" and args.action in ("catalog", "find"):
             query = " ".join(args.query) if args.action == "find" else None
             data = {"kind": "skill-catalog", **skill_index.catalog(
-                HOME_DIR, skill_updates.inventory(HOME_DIR), skill_sources.load_sources(HOME_DIR), query=query,
+                HOME_DIR, skill_updates.inventory(HOME_DIR), skill_sources.load_sources(HOME_DIR),
+                query=query, host=args.host,
             )}
         elif command == "skills":
             with contextlib.nullcontext() if read_only else update_lock():

@@ -119,7 +119,8 @@ and selected stable/beta casks.
 update-apps skills list     # Inventory roots, shared copies and broken links
 update-apps skills check    # Preview available updates; install nothing
 update-apps skills update   # Update supported sources without app upgrades
-update-apps skills catalog  # Report shared directories and name conflicts
+update-apps skills catalog  # Compare local copies and identify host variants
+update-apps skills find sql --host codex --verbose  # Show the installed path
 update-apps skills find thesis figures  # Show up to three relevant skills
 ```
 
@@ -215,7 +216,19 @@ copy and conflicting directories stay untouched.
 Skill files are available for the IDE to use when the skill is invoked.
 
 `skills catalog --json` reports physical directories, shared links, identical
-copies and same-name conflicts. `skills find` searches installed names and
+copies and same-name conflicts. Registered gstack renders from the same source
+appear under `host_variants`. These contain host-specific instructions and stay
+separate. `skills catalog --verbose` shows paths for unresolved names. A
+same-name link to a managed catalog skill shares the target's update. The
+updater leaves independent copies in place.
+
+Use `skills find QUERY --host HOST` to search just the installed copies for
+`codex`, `claude`, `antigravity`, `antigravity-ide`, `agy` (Antigravity CLI)
+or `copilot`. A missing host copy returns no match for that skill. Add
+`--verbose` to see the selected path. Without a host, ambiguous results
+keep `installed` set to `null`.
+
+`skills find` searches installed names and
 frontmatter descriptions alongside configured triggers. It expands common
 Russian and English terms locally and returns at most three short matches.
 Agents can then open the relevant skill and the reference material needed for

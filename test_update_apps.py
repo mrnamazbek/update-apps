@@ -180,6 +180,10 @@ class AppUpdaterTests(unittest.TestCase):
                 patch.object(app, "discover") as discover, patch.object(app, "update_lock") as lock:
             catalog = run("catalog")
             search = run("find", "графики", "диссертации")
+            scoped = run("find", skill.name, "--host", "codex")
+            self.assertEqual(scoped["matches"][0]["installed"], str(skill.resolve()))
+            self.assertEqual(run("find", "--host", "codex", skill.name), scoped)
+            self.assertEqual(run("find", skill.name, "--host", "claude")["matches"], [])
             discover.assert_not_called()
             lock.assert_not_called()
         self.assertTrue(any(entry["name"] == skill.name for entry in catalog["entries"]))

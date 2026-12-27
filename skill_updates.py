@@ -1034,6 +1034,14 @@ def _catalog_status(home, cache, owned, apply, recovery_issues, *, verbose):
     return results, covered
 
 
+def _untracked(rows, covered=()):
+    # A same-name alias shares the catalog target's update, never its own write.
+    managed = {(row["name"], row["resolved"]) for row in rows
+               if row["source"] == "antigravity-catalog"}
+    return [row for row in rows if row["source"] == "untracked" and row["path"] not in covered
+            and not (row["linked"] and (row["name"], row["resolved"]) in managed)]
+
+
 def manage(action="check", home=None, *, verbose=False):
     home = Path.home() if home is None else Path(home)
     if action == "update":
@@ -1045,7 +1053,7 @@ def manage(action="check", home=None, *, verbose=False):
             recovery_issues = {"*": "Interrupted skill replacement requires recovery; run update-apps skills update"}
     data = inventory(home)
     if action == "list":
-        return {**data, "untracked": [entry for entry in data["skills"] if entry["source"] == "untracked"]}
+        return {**data, "untracked": _untracked(data["skills"])}
     results = []
     for status in gstack_status(data["gstack_installs"], verbose=verbose):
         if status.get("status") == "action_required":
@@ -1083,7 +1091,7 @@ def manage(action="check", home=None, *, verbose=False):
                    for path in row.get("repairable_links", [])}
         data["broken"] = [item for item in data["broken"] if item["path"] not in planned]
         data["counts"]["broken"] = len(data["broken"])
-    untracked = [entry for entry in data["skills"] if entry["source"] == "untracked" and entry["path"] not in covered]
+    untracked = _untracked(data["skills"], covered)
     return {"counts": data["counts"], "results": results, "broken": data["broken"],
             "untracked": untracked, "note": "Verified custom skills keep local edits. Unknown copies are left alone. Reload IDE sessions after updates."}
 

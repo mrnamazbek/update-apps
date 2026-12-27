@@ -11,6 +11,9 @@ The list contains short descriptions and the path of each uniquely installed
 match.
 
 Pick the best match for the requested task. Read its `SKILL.md` and the
-specific references needed for the task. A match with an ambiguous installation
-requires an exact local path before use. If none fits, continue without a skill.
+specific references needed for the task. For ambiguous installations, repeat the
+search with `--host` and the current client (`codex`, `claude`, `antigravity`,
+`antigravity-ide`, `agy` or `copilot`). Use only a unique installed path.
+If the client is unknown, keep the ambiguity explicit. If none fits, continue
+without a skill.
 The lookup is read-only and does not authorize installation or updates.

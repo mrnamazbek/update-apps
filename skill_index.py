@@ -138,17 +138,67 @@ def _find(sources, installations, descriptions, query):
     return [match for _, match in ranked[:3]]
 
 
-def catalog(home, inventory, sources, query=None):
+HOST_ROOTS = {
+    "codex": (".codex/skills",),
+    "claude": (".claude/skills",),
+    "antigravity": (".gemini/config/skills", ".gemini/antigravity/skills"),
+    "antigravity-ide": (".gemini/antigravity-ide/skills",),
+    "agy": (".gemini/antigravity-cli/skills",),
+    "copilot": (".copilot/skills",),
+}
+
+
+def _host_variants(home, name, paths, installs):
+    """Recognize gstack's host-specific output, never a name prefix alone."""
+    if name != "gstack" and not name.startswith("gstack-"):
+        return False
+    from skill_updates import GSTACK_RENDERS
+
+    origins = defaultdict(dict)
+    for entry in installs:
+        root, source = Path(entry["root"]), Path(entry["source"])
+        host = entry["host"]
+        if (host not in HOST_ROOTS or root not in {home / p for p in HOST_ROOTS[host]}
+                or Path(entry["installation"]) != root / "gstack"):
+            continue
+        try:
+            source = source.resolve(strict=True)
+            target = (root / name).resolve(strict=True)
+            if (str(target) not in paths or not source.is_relative_to(home)
+                    or not target.is_relative_to(home)):
+                continue
+            if name != "gstack" and host in GSTACK_RENDERS:
+                if target != source / GSTACK_RENDERS[host] / "skills" / name:
+                    continue
+            elif name != "gstack" or target != source:
+                marker = target / (".source-path" if name == "gstack" else ".gstack-owned")
+                if (target != root / name or marker.is_symlink() or not marker.is_file()
+                        or marker.stat().st_size > 4096 or marker.read_text().strip() != str(source)):
+                    continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        origins[source][host] = str(target)
+    return any(set(hosts.values()) == paths for hosts in origins.values())
+
+
+def catalog(home, inventory, sources, query=None, *, host=None):
     """Return a local audit, or at most three short matches when querying."""
     paths_by_name = defaultdict(set)
     names = {}
     rows = inventory["skills"]
+    if host is not None:
+        roots = {str(Path(home) / root) for root in HOST_ROOTS[host]}
+        boundary = Path(home).resolve()
+        rows = [row for row in rows if row["root"] in roots
+                and Path(row["resolved"]).is_relative_to(boundary)]
     for row in rows:
         key = row["name"].casefold()
         paths_by_name[key].add(row["resolved"])
         names.setdefault(key, row["name"])
     if query is not None:
         home = Path(home).resolve()
+        if host is not None:
+            sources = [source for source in sources if source["name"].casefold() in names]
         installations = {key: (paths, names[key]) for key, paths in paths_by_name.items()}
         descriptions = {path: _read_description(home, path) for path in {row["resolved"] for row in rows}}
         return {"matches": _find(sources, installations, descriptions, query)}
@@ -165,10 +215,13 @@ def catalog(home, inventory, sources, query=None):
                         "paths": sorted({row["path"] for row in copies}),
                         "sources": sorted({row["source"] for row in copies})})
 
-    duplicates, conflicts, digests = [], [], {}
+    duplicates, conflicts, variants, digests = [], [], [], {}
     home = Path(home).resolve()
     for key, paths in sorted(paths_by_name.items()):
         if len(paths) < 2:
+            continue
+        if _host_variants(home, names[key], paths, inventory.get("gstack_installs", [])):
+            variants.append({"name": names[key], "resolved": sorted(paths)})
             continue
         by_digest = defaultdict(list)
         for resolved in sorted(paths):
@@ -188,7 +241,8 @@ def catalog(home, inventory, sources, query=None):
     return {
         "counts": {"entries": len(rows), "unique_directories": len(entries),
                    "approved_sources": len(sources), "duplicate_groups": len(duplicates),
-                   "conflicts": len(conflicts)},
+                   "host_variants": len(variants), "conflicts": len(conflicts)},
+        "host_variants": variants,
         "entries": entries,
         "sources": sorted(sources, key=lambda source: source["name"].casefold()),
         "duplicates": duplicates,

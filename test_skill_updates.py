@@ -110,6 +110,19 @@ class SkillUpdatesTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unsupported file"):
             skills.digest_tree(root)
 
+    def test_link_to_a_managed_installation_is_counted_once(self):
+        root, latest, _ = self.catalog_fixture(content="new")
+        alias_root = self.home / ".gemini/antigravity-ide/skills"
+        alias_root.mkdir(parents=True)
+        (alias_root / "example").symlink_to(root / "example")
+        (alias_root / "renamed").symlink_to(root / "example")
+        with patch.object(skills, "catalog_release", return_value=("1", "a" * 40)), \
+                patch.object(skills, "snapshot", return_value=latest):
+            result = skills.manage("check", self.home)
+        self.assertEqual(result["untracked"], skills.manage("list", self.home)["untracked"])
+        self.assertEqual([r["name"] for r in result["untracked"]], ["renamed"])
+        self.assertEqual([r["name"] for r in result["results"]], ["example"])
+
     def test_shared_links_are_inventoried_but_never_copied(self):
         canonical = self.skill(self.home / ".codex/skills/custom")
         other = self.home / ".cursor/skills"

@@ -105,6 +105,55 @@ class SkillCatalogTests(unittest.TestCase):
                 self.assertEqual(results[0]["name"], name)
                 self.assertEqual(results[0]["description"], skills[name])
 
+    def test_host_search_only_returns_installed_copies_in_that_host(self):
+        codex = self.skill(".codex/skills", "report", "---\ndescription: Codex report\n---")
+        other = self.skill(".claude/skills", "report", "---\ndescription: Claude report\n---")
+        alias = self.home / ".gemini/config/skills/report"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(codex, target_is_directory=True)
+        rows = skill_updates.inventory(self.home)
+        for host, expected in (("codex", codex), ("claude", other), ("antigravity", codex)):
+            result = skill_index.catalog(self.home, rows, [], "report", host=host)
+            self.assertEqual(result["matches"][0]["installed"], str(expected))
+        sources = [source("report", "Approved elsewhere")]
+        self.assertEqual(skill_index.catalog(self.home, rows, sources, "report",
+                                             host="antigravity-ide")["matches"], [])
+
+    def test_host_variants_require_registered_renders_of_one_source(self):
+        folder = self.home / "gstack"
+        codex = self.skill("gstack/.agents/skills", "gstack-ship", "codex")
+        claude = self.skill(".claude/skills", "gstack-ship", "claude")
+        marker = claude / ".gstack-owned"
+        marker.write_text(str(folder))
+        root = self.home / ".codex/skills"
+        root.mkdir(parents=True)
+        (root / codex.name).symlink_to(codex, target_is_directory=True)
+        registry = self.home / ".gstack/installs.tsv"
+        registry.parent.mkdir()
+        registry.write_text("".join(
+            f"{host}\tglobal\t-\t{path}\t{path}/gstack\t{folder}\t1.0\n"
+            for host, path in (("codex", root), ("claude", claude.parent))
+        ))
+
+        def audit():
+            return skill_index.catalog(self.home, skill_updates.inventory(self.home), [])
+
+        with patch.object(skill_updates, "digest_tree", side_effect=AssertionError("hashed host render")):
+            result = audit()
+        self.assertEqual(result["conflicts"], [])
+        self.assertEqual(result["host_variants"][0]["name"], codex.name)
+        self.assertEqual(result["counts"]["host_variants"], 1)
+        marker.write_text(str(self.home / "unrelated"))
+        self.assertEqual(len(audit()["conflicts"]), 1)
+        marker.unlink()
+        marker.symlink_to(self.home / "marker")
+        (self.home / "marker").write_text(str(folder))
+        self.assertEqual(len(audit()["conflicts"]), 1)
+        marker.unlink()
+        marker.write_text(str(folder))
+        self.skill(".gemini/config/skills", codex.name, "third-party copy")
+        self.assertEqual(len(audit()["conflicts"]), 1)
+
     def test_description_read_is_bounded_to_frontmatter(self):
         self.skill(".claude/skills", "published", '\ufeff---\nname: published\n'
                    'description: "Checks release\n  notes and packages."\n'
