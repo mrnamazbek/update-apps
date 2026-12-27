@@ -8,6 +8,8 @@ import subprocess
 import sys
 import unicodedata
 
+import app_channels
+
 
 def interactive():
     return (sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
@@ -153,13 +155,17 @@ class Report:
                     self.review.append("Check separately · " + item["name"] + " — " +
                                        (item.get("reason") or versions(item)[1]))
                 continue
+            if source == "managed-cask":
+                if item.get("update_available"):
+                    groups.setdefault("Brew casks", []).append(item)
+                continue
             if item.get("review_required"):
                 self.review.append(item["name"] + " · " + versions(item)[1] + " — release ordering needs review")
                 continue
             verified = True
             if source == "homebrew":
                 groups["Brew formulae"] = item["outdated"].get("formulae", [])
-                groups["Brew casks"] = item["outdated"].get("casks", [])
+                groups["Brew casks"] = list(item["outdated"].get("casks", []))
             elif source == "app-store":
                 groups["App Store"] = item["outdated"]
             elif item.get("update_available"):
@@ -236,6 +242,9 @@ class Report:
             self.inventory(data)
         else:
             return False
+        notice = app_channels.native_notice(data)
+        if notice:
+            self.notes.append(notice)
         for error in data.get("errors", []):
             if isinstance(error, dict):
                 error = f"{error['source']} check failed — {error['error']}"
@@ -297,10 +306,8 @@ class Report:
                     rows.append(versions(item))
                     continue
                 value = clean(item["version"])
-                if item.get("auto_updates"):
-                    value += " · Own updater"
-                elif item["source"] not in ("app-store", "app-store-ios", "macos", "vendor"):
-                    value += " · " + clean(item["updater"])
+                if item["source"] not in ("app-store", "app-store-ios", "macos"):
+                    value += " · " + clean(app_channels.channel(item))
                 rows.append((clean(item["name"]), value))
             groups[name] = rows
         longest = max((cells(key) for rows in groups.values() for key, _ in rows), default=0)

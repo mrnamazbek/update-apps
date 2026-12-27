@@ -10,8 +10,8 @@ update-apps list     # See which updater manages each app
 update-apps skills check   # Preview agent skill updates across IDEs
 ```
 
-`update-apps` is an independent orchestrator. It calls **Homebrew** and **MAS**;
-it does not fork or modify them. Direct-download apps cannot be added to MAS.
+`update-apps` is an independent orchestrator. It calls **Homebrew** and **MAS**
+through their existing commands. Direct-download apps cannot be added to MAS.
 This early release makes the boundary visible: automatic updates, adoption
 candidates, vendor-installer steps, and unsupported apps are reported separately.
 
@@ -80,9 +80,10 @@ or recurring task is installed.
 | Source | Behavior |
 | --- | --- |
 | Installed Homebrew formulae | Runs `brew upgrade --formula` |
-| Installed Homebrew casks | Runs `brew upgrade --cask --greedy`, including self-updating casks |
+| Installed Homebrew casks | Updates eligible casks and leaves self-updating apps with their vendors by default |
+| [Selected closed apps](#update-selected-apps-when-they-are-closed) | Checks the installed version and upgrades supported apps individually |
 | Eligible Mac App Store apps | Runs `mas update` |
-| Recognized manual desktop apps | Attempts conservative Homebrew adoption; see below |
+| Recognized manual desktop apps | Attempts adoption for eligible matching apps |
 | DuoBar | Checks stable releases and installs a verified app update |
 | Insomnia keep-awake utility | Checks stable releases; opens vendor instructions when an update is needed |
 | FortiClient VPN-only | Checks the official download; opens its verified installer when an update is needed |
@@ -112,6 +113,59 @@ uninstallation to bypass a mismatch.
 The mapping includes tools such as Stats, Mos, Chrome, Edge, Obsidian, Cursor,
 JetBrains Toolbox, and others. It preserves existing Homebrew pins, tap trust,
 and selected stable/beta casks.
+
+Apps that update themselves require an explicit adoption request. Apps that
+need a vendor installer stay on their existing channel. A registration and
+a targeted upgrade are separate operations.
+
+### Update selected apps when they are closed
+
+By default, apps such as Chrome keep their own updater. A Homebrew receipt
+can lag behind the app on disk. `update-apps` checks the installed bundle
+version to avoid downloading an update the app has already installed.
+
+To let Homebrew update selected apps when you run `update-apps`, first use
+`update-apps list` to confirm that Homebrew already manages each app. Create
+the folder with `mkdir -p ~/.config/update-apps` if needed. Edit
+`~/.config/update-apps/managed-casks.txt` and add one token per line.
+For example, to select Claude, Mos and UTM, keep any existing entries and add
+
+```text
+claude
+mos
+utm
+```
+
+| Supported apps | Homebrew tokens, in the same order |
+| --- | --- |
+| Antigravity, Antigravity IDE | `antigravity`, `antigravity-ide` |
+| ChatGPT, Claude | `chatgpt`, `claude` |
+| CrystalFetch, Gemini 2, Hammerspoon | `crystalfetch`, `gemini`, `hammerspoon` |
+| Mos, Tabby, UTM, Wave | `mos`, `tabby`, `utm`, `wave` |
+
+Run `update-apps check` to preview, then `update-apps` to apply updates.
+The file selects existing installations. It does not install missing apps
+or create a schedule. Each selected token is excluded from the bulk upgrade.
+The expanded Homebrew lookup is read-only.
+
+Before a targeted upgrade, the tool checks the official cask, receipt, app
+path, bundle ID, signing team, Gatekeeper assessment and available release.
+It verifies the signature and version again after Homebrew finishes. The
+running-app check happens just before invoking Homebrew. An independent
+app launch or vendor update can still race that check.
+
+| Result | What to do |
+| --- | --- |
+| `current` | The installed version already matches or exceeds the target. |
+| `deferred` | Close the app when convenient and run the command again. |
+| `pinned` | The Homebrew pin is respected. |
+| `action_required` or `failed` | Read the reason before retrying. The command returns a nonzero exit code. |
+| Newer version listed for another channel | Check the app's own updater. Its rollout may differ from Homebrew's. |
+
+Remove a token to restore its usual update policy. To exclude it from
+Homebrew actions in this tool, put the bare token on its own line in
+`~/.config/update-apps/excluded-casks.txt`. Exclusions take precedence.
+The app's own preferences and system update settings remain in effect.
 
 ### Agent skills across IDEs
 
