@@ -14,7 +14,9 @@ class ChannelTests(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.apps = self.home / "Applications"
         self.path = self.apps / "Claude.app"
-        self.path.mkdir(parents=True)
+        self.plist = self.path / "Contents/Info.plist"
+        self.plist.parent.mkdir(parents=True)
+        self.plist.write_text("original")
         self.config = self.home / ".config/update-apps/managed-casks.txt"
         self.config.parent.mkdir(parents=True)
         self.config.write_text("claude\n")
@@ -138,6 +140,26 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         verify.assert_called_once_with(self.path, self.info["bundle_id"], "Q6L2SF6YDW")
         execute.assert_not_called()
+
+    def test_changed_local_state_defers_upgrade_until_rescan(self):
+        for changed in (self.plist, self.receipt):
+            with self.subTest(file=changed.name):
+                original = changed.read_bytes()
+                def check_processes(cmd, **kwargs):
+                    if cmd[0] == "/bin/ps":
+                        changed.write_bytes(original + b"\n")
+                    return self.capture(cmd, **kwargs)
+
+                with patch.object(app, "capture", side_effect=check_processes), \
+                        patch.object(app, "app_info", return_value=self.info), \
+                        patch.object(app, "verify_app", return_value=self.info), \
+                        patch.object(app, "execute") as execute:
+                    target, = app.discover()["apps"]
+                    result = app.app_channels.apply(target, app.discover, app.capture, execute, app.verify_app, False)
+                execute.assert_not_called()
+                self.assertEqual(result["status"], "deferred")
+                self.assertIn("changed", result["reason"])
+                changed.write_bytes(original)
 
     def test_native_updater_wins_race(self):
         with patch.object(app, "capture", side_effect=self.capture), \

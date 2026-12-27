@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_@.+-]*")
@@ -170,6 +171,20 @@ def plan(app, cask, root, room, newer, capture):
     return row
 
 
+def _installation_stamp(path, receipt):
+    """Detect local changes during preflight. Homebrew owns the subsequent move."""
+    stamp = []
+    for item in (path, path / "Contents/Info.plist", receipt):
+        if not item.is_absolute() or item.resolve(strict=True) != item:
+            raise ValueError("Unexpected app or receipt path")
+        info = item.lstat()
+        expected_type = stat.S_ISDIR if item == path else stat.S_ISREG
+        if not expected_type(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
+            raise ValueError("Unexpected app or receipt type, owner or permissions")
+        stamp.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return stamp
+
+
 def apply(app, discover, capture, execute, verify, verbose):
     expected = app["managed_cask"]
     if not expected["update_available"]:
@@ -179,6 +194,9 @@ def apply(app, discover, capture, execute, verify, verbose):
     token = app["updater"]
     _, identity, team = PROFILES[token]
     try:
+        room = Path(capture(["brew", "--caskroom"]).strip())
+        receipt = room / token / ".metadata/INSTALL_RECEIPT.json"
+        initial = _installation_stamp(path, receipt)
         fresh, = [a for a in discover()["apps"] if a["path"] == app["path"]]
         if (fresh.get("managed_cask", {}).get("status") == "current"
                 and fresh["updater"] == token and fresh["bundle_id"] == identity):
@@ -193,6 +211,8 @@ def apply(app, discover, capture, execute, verify, verbose):
             raise ValueError("Could not check running apps")
         if any(str(path) + "/" in line for line in processes.splitlines()):
             return dict(expected, status="deferred", reason="App is open · retry when closed")
+        if _installation_stamp(path, receipt) != initial:
+            return dict(expected, status="deferred", reason="App or receipt changed · retry after rescan")
         code = execute(["brew", "upgrade", "--cask", "--no-ask", token],
                        "Updating " + name, verbose=verbose)
         if code:

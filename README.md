@@ -150,14 +150,20 @@ The expanded Homebrew lookup is read-only.
 
 Before a targeted upgrade, the tool checks the official cask, receipt, app
 path, bundle ID, signing team, Gatekeeper assessment and available release.
-It verifies the signature and version again after Homebrew finishes. The
-running-app check happens just before invoking Homebrew. An independent
-app launch or vendor update can still race that check.
+It also checks that the app is closed and compares filesystem metadata for
+the app directory, its `Contents/Info.plist` and Homebrew's
+`INSTALL_RECEIPT.json` at the start and end of these checks. If the metadata
+changes, the tool defers that app and skips its Homebrew upgrade.
+
+A missing file, a redirected path, an unexpected owner or a world-writable
+file or app directory stops the upgrade. The checks do not lock the files.
+Another updater can still change the app after the final check. Once
+Homebrew finishes, `update-apps` verifies the signature and version again.
 
 | Result | What to do |
 | --- | --- |
 | `current` | The installed version already matches or exceeds the target. |
-| `deferred` | Close the app when convenient and run the command again. |
+| `deferred` | Close the app or let the other updater finish. Run `update-apps check` to rescan, then `update-apps` to retry. |
 | `pinned` | The Homebrew pin is respected. |
 | `action_required` or `failed` | Read the reason before retrying. The command returns a nonzero exit code. |
 | Newer version listed for another channel | Check the app's own updater. Its rollout may differ from Homebrew's. |
