@@ -63,6 +63,38 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertEqual(inventory["apps"][0]["source"], "app-store")
         self.assertEqual(inventory["homebrew_casks"], ["stats"])
 
+    def test_only_json_list_needs_formula_metadata(self):
+        self.bundle("Stats", "eu.exelban.Stats", "3.0")
+        casks = [{"token": "stats", "artifacts": [{"app": ["Stats.app"]}]}]
+        full = ["brew", "info", "--json=v2", "--installed"]
+        replies = {
+            tuple(full): json.dumps({"casks": casks, "formulae": [{"name": "python"}]}),
+            (*full, "--cask"): json.dumps({"casks": casks, "formulae": []}),
+            ("mas", "list", "--json"): "[]",
+        }
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app, "HOME_DIR", self.root), \
+                patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=lambda args: replies[tuple(args)]) as capture:
+            for args in (["list", "--plain"], ["--json", "resolve", "Stats"], ["list", "--json"]):
+                with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out:
+                    capture.reset_mock()
+                    self.assertEqual(app.main(args), 0)
+                    if args == ["list", "--json"]:
+                        capture.assert_any_call(full)
+                        data = json.loads(out.getvalue())["data"]
+                        self.assertEqual(data["homebrew_formulae"], ["python"])
+                        self.assertEqual(data["homebrew_casks"], ["stats"])
+                    else:
+                        capture.assert_any_call(full + ["--cask"])
+                        if "resolve" in args:
+                            self.assertEqual(json.loads(out.getvalue())["data"]["matches"][0]["source"], "homebrew")
+
+    def test_cask_only_scan_requires_explicit_cask_inventory(self):
+        with patch.object(app, "HOME_DIR", self.root), patch.object(app, "APP_DIRS", (self.root,)), \
+                patch.object(app, "capture", side_effect=lambda args: "[]" if args[0] == "mas" else "{}"):
+            with self.assertRaisesRegex(RuntimeError, "Invalid Homebrew inventory"):
+                app.discover(include_formulae=False)
+
     def test_inventory_errors_keep_homebrew_first_when_mas_fails_first(self):
         store_started = threading.Event()
 
@@ -208,8 +240,12 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertFalse(json.loads(output.getvalue())["ok"])
 
     def test_unified_update_includes_skill_sources_once(self):
-        with patch.object(app, "discover", return_value={"apps": []}), patch.object(app, "execute", return_value=0), patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []}) as manage:
+        with patch.object(app, "discover", return_value={"apps": []}) as discover, \
+                patch.object(app, "execute", return_value=0) as execute, \
+                patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []}) as manage:
             result = app.update({"apps": []})
+        discover.assert_called_once_with(include_formulae=False)
+        execute.assert_any_call(["brew", "upgrade", "--formula"])
         manage.assert_called_once_with("update", app.HOME_DIR, verbose=False)
         self.assertEqual(result["results"][-1]["name"], "agent-skills")
 

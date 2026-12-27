@@ -376,6 +376,26 @@ Check-only commands may refresh metadata or caches but do not install updates.
 
 ## Inventory performance
 
+### Reading only the app metadata needed
+
+`update-apps list` now asks Homebrew for installed casks only. On the public
+build, median time fell by **15.0%**. `update-apps list --json` still returns
+the full formula and cask inventory. Formula upgrades run as before.
+
+| Build | Median before | Median after | Time saved | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Public CLI (base `1c41b8a`) | 893.9 ms | 760.2 ms | 15.0% | 110.9 → 98.6 MiB |
+| Local development build | 884.3 ms | 723.1 ms | 18.2% | 110.1 → 98.4 MiB |
+
+Each comparison ran `update-apps list` on an Apple M3 Mac with Python 3.9.6.
+We rotated two unchanged controls and the optimized build through one warmup
+and seven timed runs each, including startup. The table uses the faster
+control median for each build. Output and exit codes matched throughout.
+Peak RSS comes from macOS `/usr/bin/time -l`. These timings cover app listing
+only and exclude downloads and installation.
+
+### Reading Homebrew and App Store inventories in parallel
+
 `update-apps list` reads Homebrew and Mac App Store inventories concurrently.
 It processes results in a fixed order and keeps App Store ownership checks
 ahead of Homebrew matching.

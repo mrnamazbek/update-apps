@@ -178,25 +178,30 @@ def user_excluded_casks():
     return tokens
 
 
-def discover():
+def discover(*, include_formulae=True):
+    # Only JSON list exposes formula names. Upgrades use brew upgrade --formula.
+    brew_command = ["brew", "info", "--json=v2", "--installed"]
+    if not include_formulae:
+        brew_command.append("--cask")
     # Read both inventories concurrently, then check results in provider order.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        brew_query = pool.submit(capture, ["brew", "info", "--json=v2", "--installed"])
+        brew_query = pool.submit(capture, brew_command)
         store_query = pool.submit(capture, ["mas", "list", "--json"])
     brew = json.loads(brew_query.result())
+    if not isinstance(brew, dict) or not isinstance(brew.get("casks"), list):
+        raise RuntimeError("Invalid Homebrew inventory format")
     store_apps = json_lines(store_query.result())
     store_ids = {entry.get("bundleID") for entry in store_apps}
     ignored = user_excluded_casks()
     selected = app_channels.selected(HOME_DIR) - ignored
     managed_paths = collections.defaultdict(list)
-    casks, formulae = brew.get("casks", []), brew.get("formulae", [])
+    casks = brew["casks"]
     for cask in casks:
         for artifact in cask.get("artifacts", []):
             if "app" in artifact:
                 target = app_channels.target(artifact, APP_DIRS[0])
                 managed_paths[target.resolve()].append(cask)
     cask_tokens = [cask["token"] for cask in casks]
-    formula_names = [formula["name"] for formula in formulae]
     apps, seen_paths, app_store_casks = [], set(), set()
     ambiguous_casks = set()
     for root in APP_DIRS:
@@ -254,8 +259,9 @@ def discover():
         "apps": sorted(apps, key=lambda app: app["name"].casefold()),
         "counts": dict(collections.Counter(app["source"] for app in apps)),
         "homebrew_casks": cask_tokens,
-        "homebrew_formulae": formula_names,
     }
+    if include_formulae:
+        result["homebrew_formulae"] = [formula["name"] for formula in brew.get("formulae", [])]
     if app_store_casks:
         result["app_store_casks"] = sorted(app_store_casks)
     if ignored:
@@ -571,7 +577,7 @@ def update(inventory, *, verbose=False):
     if execute(["brew", "update"]) != 0:
         return {"results": [], "errors": ["Homebrew metadata update failed; no app updates attempted"]}
     # Re-read ownership and available versions after the metadata refresh.
-    inventory = discover()
+    inventory = discover(include_formulae=False)
     vendor_managed = vendor_managed_apps(inventory)
     for app in inventory["apps"]:
         if app["source"] == "homebrew-candidate":
@@ -960,7 +966,7 @@ def main(argv=None):
                 raise ValueError("Raw reads are restricted to public GitHub and Homebrew HTTPS JSON endpoints")
             data = get_json(args.url)
         else:
-            inventory = discover()
+            inventory = discover(include_formulae=as_json and command == "list")
             if command == "list":
                 data = inventory
             elif command == "resolve":
