@@ -484,6 +484,26 @@ class AppUpdaterTests(unittest.TestCase):
                 app.download_file("https://filestore.fortinet.com/download.dmg", self.root / "file", max_bytes=3)
         self.assertEqual((self.root / "file").read_bytes(), b"")
 
+    def test_vercel_web_app_preserves_modern_web_guidance_contracts(self):
+        repo_dir = Path(__file__).resolve().parent
+        vercel = json.loads((repo_dir / "vercel.json").read_text())
+        self.assertEqual(vercel["outputDirectory"], "dist/site")
+        self.assertEqual(vercel["buildCommand"], "python3 build_site.py")
+        html = (repo_dir / "web/index.html").read_text()
+        css = (repo_dir / "web/styles.css").read_text()
+        js = (repo_dir / "web/app.js").read_text()
+        self.assertIn('<meta name="color-scheme" content="light dark">', html)
+        self.assertIn('command="--copy"', html)
+        self.assertIn('command="--sort"', html)
+        self.assertIn('command="--toggle-all"', html)
+        self.assertIn('closedby="any"', html)
+        self.assertIn('hidden="until-found"', html)
+        self.assertIn('light-dark(', css)
+        self.assertIn('prefers-reduced-motion', css)
+        self.assertIn('forced-colors: active', css)
+        self.assertIn('Intl.Collator', js)
+        self.assertIn('startViewTransition', js)
+
 
 if __name__ == "__main__":
     unittest.main()

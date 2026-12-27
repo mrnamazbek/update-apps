@@ -428,7 +428,36 @@ Output matched byte for byte. Memory figures are medians of five separate
 peak RSS measurements, sampled about every 4 ms across the CLI and its helper.
 Summing RSS can count shared pages twice and sampling can miss short peaks.
 
+## Support the project
+
+[Update Receipt](https://update-apps.vercel.app/#receipt) is an optional offline
+viewer for two successful `update-apps --json check` files. Compare pending counts
+and print a single page without giving anyone your app list. Keep raw JSON private.
+Fewer pending items alone cannot confirm which installations succeeded.
+
+[Coffee and support](https://update-apps.vercel.app/#coffee) are optional.
+When available, purchases and tips use hosted Gumroad pages. The CLI stays free.
+
+**One team funds the work. Everyone gets the integration.**
+If your team needs a particular Mac app, [discuss a sponsored integration
+with Namazbek](https://www.linkedin.com/in/namazbek-bekzhanov/). Share the
+app's public download page and how you install it. Agree on scope and cost
+before work starts. Every integration must pass the same safety checks.
+
+[Request an app for free](https://github.com/mrnamazbek/update-apps/issues/new)
+or [star the project](https://github.com/mrnamazbek/update-apps).
+Issues are public. Omit logs, private paths and account details.
+Run `update-apps support` to see the links offline. The command never opens
+a browser, scans installed apps or collects payments.
+
 ## Development
+
+Build the static site with `python3 build_site.py` in a clean checkout.
+Only `dist/site` is served. To activate a published product, set the public
+`GUMROAD_RECEIPT_URL` or `GUMROAD_COFFEE_URL` in Vercel and rebuild.
+Confirm ownership, checkout and payouts in the seller dashboard first. Both URLs
+must use the same seller subdomain and the exact `/l/product` or `/coffee` path.
+Omit unavailable links. Invalid URLs fail the build. No API keys are needed.
 
 ```sh
 make test

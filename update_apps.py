@@ -29,6 +29,8 @@ import update_apps_ui as ui
 from update_apps_ui import chartli_bars
 
 VERSION = "0.2.0"
+SITE_URL = "https://update-apps.vercel.app/"
+PROJECT_URL = "https://github.com/mrnamazbek/update-apps"
 HOME_DIR = Path.home()
 APP_DIRS = (Path("/Applications"), HOME_DIR / "Applications")
 FORTI_URL = "https://links.fortinet.com/forticlient/mac/vpnagent"
@@ -768,6 +770,19 @@ def check_panel(data):
 def human_output(data, compact=False, detailed=False):
     if compact:
         return
+    if data.get("kind") == "support":
+        print("  update-apps  /  Support")
+        print("  Update Receipt · preview the offline PDF report")
+        print("    " + data["receipt"])
+        print("  Coffee · optional support")
+        print("    " + data["coffee"])
+        print("  Star the project")
+        print("    " + data["project"])
+        print("  Request an app for free · public, omit logs and personal details")
+        print("    " + data["request"])
+        print("  Sponsor an integration · discuss scope on LinkedIn")
+        print("    " + data["sponsor"])
+        return
     notice = app_channels.native_notice(data)
     if notice:
         ui.plain_line(notice)
@@ -884,6 +899,7 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="Show detailed results and skill provider logs")
     subs = parser.add_subparsers(dest="command")
     subs.add_parser("doctor", help="Check required tools and explain authentication")
+    subs.add_parser("support", help="Show Update Receipt, coffee and project links offline")
     subs.add_parser("list", help="List installed apps, identities and updater coverage")
     subs.add_parser("check", help="Read pending updates without changing apps")
     resolve = subs.add_parser("resolve", help="Resolve an installed app name or bundle identifier")
@@ -915,14 +931,18 @@ def main(argv=None):
         raise
     try:
         command = args.command or "update"
-        read_only = command in ("doctor", "request", "list", "resolve", "check") or getattr(args, "dry_run", False)
+        read_only = command in ("doctor", "support", "request", "list", "resolve", "check") or getattr(args, "dry_run", False)
         read_only = read_only or (command == "skills" and args.action != "update")
-        if command not in ("doctor", "request") and sys.platform != "darwin":
+        if command not in ("doctor", "support", "request") and sys.platform != "darwin":
             raise RuntimeError("App management requires macOS; --help and doctor work on other platforms")
         if not read_only and os.geteuid() == 0:
             raise RuntimeError("Run update-apps as your normal user; package managers request administrator access when needed")
         if command == "doctor":
             data = doctor()
+        elif command == "support":
+            data = {"kind": "support", "receipt": SITE_URL + "#receipt", "coffee": SITE_URL + "#coffee",
+                    "project": PROJECT_URL, "request": PROJECT_URL + "/issues/new",
+                    "sponsor": "https://www.linkedin.com/in/namazbek-bekzhanov/"}
         elif command == "skills" and args.action in ("catalog", "find"):
             query = " ".join(args.query) if args.action == "find" else None
             data = {"kind": "skill-catalog", **skill_index.catalog(

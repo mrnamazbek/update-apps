@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <title>update-apps | Safe macOS App &amp; Cross-IDE Skill Updater</title>
+  <meta name="description" content="One macOS CLI orchestrator for Homebrew, Mac App Store, verified developer downloads, and cross-IDE AI agent skills with crash recovery.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e40af'/%3E%3Cpath d='M16 7v12m0-12-5 5m5-5 5 5M9 24h14' stroke='%23ffffff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#main-heading">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11m0-11-4.5 4.5M12 4l4.5 4.5M5 19h14"/>
+          </svg>
+        </span>
+        <span class="brand-name">update-apps</span>
+        <span class="version-pill">v0.2.0</span>
+      </a>
+
+      <nav aria-label="Primary" class="site-nav">
+        <ul class="nav-list">
+          <li><a href="#command-builder">Commands</a></li>
+          <li><a href="#terminal-preview">Preview</a></li>
+          <li><a href="#provider-matrix">Providers</a></li>
+          <li><a href="#safeguards-accordion">Safeguards</a></li>
+          <li><a href="#receipt">Receipt</a></li>
+          <li><a href="#coffee">Support</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="btn-secondary" command="show-modal" commandfor="architecture-dialog">
+          Trust &amp; Recovery
+        </button>
+        <button type="button" id="theme-toggle" class="theme-toggle">
+          <span class="theme-opt-dark">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/>
+            </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-opt-light">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>
+            </svg>
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-flow">
+    <section class="hero" aria-labelledby="main-heading">
+      <div class="hero-copy">
+        <p class="eyebrow">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>macOS CLI · Zero Third-Party Dependencies · Python 3.9+</span>
+        </p>
+        <h1 id="main-heading" tabindex="-1">One command for verified macOS app &amp; AI skill updates</h1>
+        <p class="hero-lead">
+          Orchestrates Homebrew, the Mac App Store, signed direct downloads, and cross-IDE agent skills without forcing app adoption, overwriting custom skills, or hiding partial failures.
+        </p>
+        <div class="hero-links">
+          <a class="btn-primary" href="#command-builder">Build a Command</a>
+          <a class="btn-ghost" href="https://github.com/mrnamazbek/update-apps" rel="noopener">GitHub</a>
+          <a class="btn-ghost" href="#receipt">Update Receipt</a>
+        </div>
+      </div>
+
+      <div class="hero-install copyable" aria-label="Quick installation snippet">
+        <div class="snippet-header">
+          <span class="snippet-title">Install locally (stdlib only)</span>
+          <span class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="hero-install-code" aria-label="Copy installation commands">
+              <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 6 9 17l-5-5"/>
+              </svg>
+            </button>
+            <span class="tip" role="status"></span>
+          </span>
+        </div>
+        <pre tabindex="0" role="region" aria-label="Installation commands"><code id="hero-install-code">brew install mas
+git clone https://github.com/mrnamazbek/update-apps.git
+cd update-apps &amp;&amp; make install-local
+update-apps check</code></pre>
+      </div>
+    </section>
+
+    <section aria-labelledby="metrics-heading" class="section-block">
+      <h2 id="metrics-heading">How updates work</h2>
+      <div class="bento-grid">
+        <article class="card bento-card">
+          <header>
+            <span class="badge badge-info">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+              Identity First
+            </span>
+            <h3>Bundle ID Ownership</h3>
+          </header>
+          <p>Matches <code>CFBundleIdentifier</code> and resolved paths instead of display names, distinguishing Kong Insomnia from the <code>krishhgg/Insomnia</code> keep-awake utility.</p>
+          <footer>
+            <span class="kpi-stat">21+</span>
+            <span class="kpi-label">mapped bundle IDs &amp; casks</span>
+          </footer>
+        </article>
+
+        <article class="card bento-card">
+          <header>
+            <span class="badge badge-success">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 6 9 17l-5-5"/></svg>
+              Crash Recovery
+            </span>
+            <h3>Skill recovery</h3>
+          </header>
+          <p>Before replacing a supported skill, the updater records where the old copy lives. The next run checks interrupted moves before restoring a backup.</p>
+          <footer>
+            <span class="kpi-stat">Local</span>
+            <span class="kpi-label">backups for skill changes</span>
+          </footer>
+        </article>
+
+        <article class="card bento-card">
+          <header>
+            <span class="badge badge-warn">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
+              Failure Isolation
+            </span>
+            <h3>Partial Progress, Exit 2</h3>
+          </header>
+          <p>Once discovery succeeds, a failed version check is listed alongside results from other sources. Run <code>update-apps skills check</code> to check skills independently.</p>
+          <footer>
+            <span class="kpi-stat">Exit 2</span>
+            <span class="kpi-label">review required</span>
+          </footer>
+        </article>
+
+        <article class="card bento-card">
+          <header>
+            <span class="badge badge-info">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+              Cross-IDE Sync
+            </span>
+            <h3>14 Skill Roots Tracked</h3>
+          </header>
+          <p>Deduplicates shared canonical <code>gstack</code> checkouts and hashes Antigravity catalog trees without executing arbitrary skill scripts.</p>
+          <footer>
+            <span class="kpi-stat">macOS</span>
+            <span class="kpi-label">app and skill updates</span>
+          </footer>
+        </article>
+      </div>
+    </section>
+
+    <section id="command-builder" aria-labelledby="builder-heading" class="section-block">
+      <div class="section-intro">
+        <h2 id="builder-heading">Interactive Command Builder</h2>
+        <p>Select a workflow and output mode to inspect the exact CLI invocation, lock scope, and exit behavior.</p>
+      </div>
+
+      <div class="builder-layout">
+        <fieldset class="choice-fieldset">
+          <legend>1. Choose subcommand</legend>
+          <div class="choice-grid">
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="check" checked>
+              <span class="choice-title"><code>check</code></span>
+              <span class="choice-desc">Read-only preview of pending apps &amp; skills.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="update">
+              <span class="choice-title"><code>update</code></span>
+              <span class="choice-desc">Locked update across all verified channels.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="list">
+              <span class="choice-title"><code>list</code></span>
+              <span class="choice-desc">Inspect bundle IDs and updater ownership.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="adopt stats">
+              <span class="choice-title"><code>adopt stats</code></span>
+              <span class="choice-desc">Register matching manual app with Homebrew.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="skills check">
+              <span class="choice-title"><code>skills check</code></span>
+              <span class="choice-desc">Audit IDE skill roots without MAS or Brew.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="skills update">
+              <span class="choice-title"><code>skills update</code></span>
+              <span class="choice-desc">Update gstack &amp; catalog skills safely.</span>
+            </label>
+            <label class="card choice-card">
+              <input type="radio" name="subcommand" value="support">
+              <span class="choice-title"><code>support</code></span>
+              <span class="choice-desc">See report, coffee and project links offline.</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="builder-controls">
+          <fieldset class="flags-fieldset">
+            <legend>2. Output &amp; safety flags</legend>
+            <div class="flag-row">
+              <label class="flag-chip">
+                <input type="checkbox" id="flag-json" value="--json">
+                <span><code>--json</code> envelope</span>
+              </label>
+              <label class="flag-chip">
+                <input type="checkbox" id="flag-plain" value="--plain">
+                <span><code>--plain</code> no charts</span>
+              </label>
+              <label class="flag-chip">
+                <input type="checkbox" id="flag-dry-run" value="--dry-run">
+                <span><code>--dry-run</code> read-only</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="builder-output copyable">
+            <div class="snippet-header">
+              <span class="snippet-title">Generated command</span>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="builder-command-text" aria-label="Copy generated command">
+                  <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Generated CLI command"><code id="builder-command-text">update-apps check</code></pre>
+            <div class="builder-meta">
+              <span id="builder-lock-badge" class="badge badge-success">Read-only · No mutation lock</span>
+              <p id="builder-explanation">Inspects Homebrew, MAS, direct releases, and IDE skills without changing installed bundles.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="terminal-preview" aria-labelledby="preview-heading" class="section-block">
+      <div class="section-intro">
+        <h2 id="preview-heading">Terminal UX &amp; Output Modes</h2>
+        <p>Compact TTY summary panels lead with actionable findings, fall back cleanly on narrow terminals or missing Chartli, and preserve a strict JSON envelope for automation.</p>
+      </div>
+
+      <div class="tabs" id="simulator-tabs">
+        <div class="tablist scroller" role="tablist" focusgroup="tablist nomemory" aria-label="Terminal output scenarios">
+          <button type="button" role="tab" id="tab-current" aria-selected="true" focusgroupstart>All Current</button>
+          <button type="button" role="tab" id="tab-updates">Updates + Chartli</button>
+          <button type="button" role="tab" id="tab-partial">Partial Coverage (Exit 2)</button>
+          <button type="button" role="tab" id="tab-skills">Skill Audit</button>
+          <button type="button" role="tab" id="tab-json">JSON Envelope</button>
+        </div>
+
+        <div class="panels-stack">
+          <div role="tabpanel" aria-labelledby="tab-current" tabindex="0">
+            <div class="panel-surface terminal-card copyable">
+              <div class="snippet-header">
+                <span class="snippet-title"><code>update-apps check</code> · converged system (exit 0)</span>
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="term-current" aria-label="Copy all current terminal output">
+                    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6 9 17l-5-5"/></svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+              </div>
+              <pre tabindex="0" role="region" aria-label="All current terminal output"><code id="term-current">╭─ update-apps ──────────────────────────────────────╮
+│ ✓ Managed apps up to date                          │
+│ ✓ Managed skills up to date                        │
+╰────────────────────────────────────────────────────╯</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-updates" hidden="until-found">
+            <div class="panel-surface terminal-card copyable">
+              <div class="snippet-header">
+                <span class="snippet-title"><code>update-apps check</code> · pending updates with Chartli bars (exit 0)</span>
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="term-updates" aria-label="Copy updates terminal output">
+                    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6 9 17l-5-5"/></svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+              </div>
+              <pre tabindex="0" role="region" aria-label="Updates available terminal output"><code id="term-updates">╭─ update-apps ──────────────────────────────────────╮
+│ ↑ 4 updates available                              │
+│ ! Skills · 1 available                             │
+╰────────────────────────────────────────────────────╯
+  Brew formulae  ███████████████                1
+  Brew casks     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓ 2
+  Direct apps    ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                1
+homebrew pending updates:
+  jq: 1.7 -> 1.8
+  stats: 3.0.23 -> 3.0.24
+  mos: 3.4.0 -> 3.5.0
+DuoBar: 1.3.2 (latest 1.3.3) — update available</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-partial" hidden="until-found">
+            <div class="panel-surface terminal-card copyable">
+              <div class="snippet-header">
+                <span class="snippet-title"><code>update-apps check</code> · MAS offline + skill link error (exit 2)</span>
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="term-partial" aria-label="Copy partial coverage terminal output">
+                    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6 9 17l-5-5"/></svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+              </div>
+              <pre tabindex="0" role="region" aria-label="Partial coverage terminal output"><code id="term-partial">╭─ update-apps ──────────────────────────────────────╮
+│ ! App checks need attention                        │
+│ ! Skills · 1 to review · 1 broken link             │
+╰────────────────────────────────────────────────────╯
+app-store check failed — mas unavailable
+  antigravity catalog — registry offline</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-skills" hidden="until-found">
+            <div class="panel-surface terminal-card copyable">
+              <div class="snippet-header">
+                <span class="snippet-title"><code>update-apps skills check</code> · custom edits &amp; broken links protected (exit 2)</span>
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="term-skills" aria-label="Copy skill audit output">
+                    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6 9 17l-5-5"/></svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+              </div>
+              <pre tabindex="0" role="region" aria-label="Skill audit output"><code id="term-skills">Agent skills: 1 action required, 1436 current; 87 untracked/custom; 24 broken links
+1961 entries across 12 roots
+Needs review: ~/.gemini/config/skills/security-audit — Customized or untracked source version; kept unchanged
+Broken skill: ~/.cursor/skills/lazyweb-skill
+Custom and bundled skills keep their existing owners.</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-json" hidden="until-found">
+            <div class="panel-surface terminal-card copyable">
+              <div class="snippet-header">
+                <span class="snippet-title"><code>update-apps --json update</code> · structured automation output</span>
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="term-json" aria-label="Copy JSON envelope output">
+                    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <svg class="icon-check" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6 9 17l-5-5"/></svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+              </div>
+              <pre tabindex="0" role="region" aria-label="JSON output example"><code id="term-json">{
+  "ok": false,
+  "data": {
+    "results": [
+      { "name": "homebrew-formulae", "status": "completed", "exit_code": 0 },
+      { "name": "DuoBar", "status": "updated", "version": "1.3.3" },
+      { "name": "FortiClient", "status": "action_required", "reason": "Finish the Fortinet installer and macOS administrator authentication" }
+    ],
+    "vendor_managed": [
+      { "name": "Google Chrome", "source": "homebrew", "auto_updates": true }
+    ]
+  }
+}</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="provider-matrix" aria-labelledby="matrix-heading" class="section-block">
+      <div class="section-intro">
+        <h2 id="matrix-heading">Provider Ownership &amp; Safety Matrix</h2>
+        <p>Check which tool owns an update, what it verifies and when it needs your help.</p>
+      </div>
+
+      <search aria-label="Filter update providers" class="table-toolbar">
+        <div class="search-field">
+          <label for="provider-search">Filter by provider, channel, or verification rule</label>
+          <input type="search" id="provider-search" placeholder="e.g. DuoBar, brew, mas, gstack, FortiClient">
+        </div>
+        <p id="filter-count" class="filter-count" aria-live="polite">Showing 8 of 8 providers</p>
+      </search>
+
+      <p id="table-sort-status" role="status" class="visually-hidden"></p>
+
+      <div tabindex="0" role="region" aria-labelledby="provider-caption" class="table-wrapper">
+        <table id="provider-table">
+          <caption id="provider-caption">Verified provider ownership, security gates, and recovery behavior</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-type="text">
+                <button type="button" commandfor="provider-table" command="--sort">Provider</button>
+              </th>
+              <th scope="col" data-type="text">
+                <button type="button" commandfor="provider-table" command="--sort">Ownership Proof</button>
+              </th>
+              <th scope="col" data-type="text">
+                <button type="button" commandfor="provider-table" command="--sort">Verification Gate</button>
+              </th>
+              <th scope="col" data-type="number">
+                <button type="button" commandfor="provider-table" command="--sort">Max Retries</button>
+              </th>
+              <th scope="col">Failure &amp; Recovery Policy</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Homebrew Formulae</th>
+              <td><code>brew info --json=v2</code></td>
+              <td>Formula receipt &amp; Homebrew tap trust</td>
+              <td data-value="0">0 (native)</td>
+              <td>If the metadata refresh fails, review the error before trying again.</td>
+            </tr>
+            <tr>
+              <th scope="row">Homebrew Casks</th>
+              <td>Exact resolved path &amp; <code>CFBundleIdentifier</code></td>
+              <td>Matches version; clears greedy env for <code>auto_updates</code></td>
+              <td data-value="0">0 (native)</td>
+              <td>Skips candidate adoption if MAS inventory failed or bundle version mismatches.</td>
+            </tr>
+            <tr>
+              <th scope="row">Mac App Store (mas)</th>
+              <td><code>_MASReceipt/receipt</code> &amp; <code>mas list</code></td>
+              <td>App Store receipt takes precedence over casks</td>
+              <td data-value="0">0 (native)</td>
+              <td>Uses your App Store session. Initial inventory requires both Homebrew and MAS.</td>
+            </tr>
+            <tr>
+              <th scope="row">DuoBar (Direct GitHub)</th>
+              <td><code>com.mikeli.duobar</code> single bundle</td>
+              <td>SHA-256 stream, Team <code>M42BR3TVW4</code>, Gatekeeper</td>
+              <td data-value="0">0</td>
+              <td>Moves the previous bundle to Trash and attempts rollback if the final rename fails.</td>
+            </tr>
+            <tr>
+              <th scope="row">FortiClient VPN</th>
+              <td><code>com.fortinet.FortiClient</code></td>
+              <td>VPN disconnected, Team <code>AH4XFXJ7DK</code>, <code>spctl</code></td>
+              <td data-value="0">0</td>
+              <td>Copies settings when available. Finish the installer and administrator prompt manually.</td>
+            </tr>
+            <tr>
+              <th scope="row">Insomnia Keep-Awake</th>
+              <td><code>com.kgarg.insomnia</code></td>
+              <td>Isolated from Kong client (<code>com.konghq.insomnia</code>)</td>
+              <td data-value="0">0</td>
+              <td>Opens the official release page. Follow the vendor instructions to finish.</td>
+            </tr>
+            <tr>
+              <th scope="row">gstack Agent Skills</th>
+              <td><code>~/.gstack/installs.tsv</code> canonical source</td>
+              <td>Official origin check, Bun runtime floor, copy check</td>
+              <td data-value="0">0 (no hard reset)</td>
+              <td>Updates shared source once via <code>gstack-ff-update</code>; verifies every registered IDE copy.</td>
+            </tr>
+            <tr>
+              <th scope="row">Antigravity Skill Catalog</th>
+              <td><code>.antigravity-install-manifest.json</code></td>
+              <td>Full-tree SHA-256 vs baseline; symlink &amp; pin guard</td>
+              <td data-value="1">1 recovery</td>
+              <td>Writes <code>skill-recovery.json</code>; preserves custom edits &amp; keeps accurate <code>untracked</code> counts.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="accordion section-block" id="safeguards-accordion" aria-labelledby="safeguards-heading">
+      <div class="accordion-header">
+        <h2 id="safeguards-heading">Reliability, Recovery &amp; Ownership FAQ</h2>
+        <button type="button" class="btn-secondary" commandfor="safeguards-accordion" command="--toggle-all" aria-expanded="false">
+          <span class="expand">Expand all</span>
+          <span class="collapse">Collapse all</span>
+        </button>
+      </div>
+
+      <details>
+        <summary>How does update-apps avoid touching Chrome, Cursor, or DBeaver Enterprise?</summary>
+        <div class="details-body">
+          <p>Homebrew apps with their own updater normally stay on that channel. Only explicitly selected supported apps can switch to managed updates when closed. Adoption requires a matching version and identity.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Where can I look for an interrupted replacement?</summary>
+        <div class="details-body">
+          <p>For DuoBar, look in Trash for the previous version. For managed skills, the updater checks recovery records on the next run. If it cannot establish ownership, review the surviving copies before continuing.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Does the updater install FortiClient silently?</summary>
+        <div class="details-body">
+          <p>No. Disconnect the VPN first. The updater verifies the installer before opening it, then macOS asks you to finish installation.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Does update-apps work on Linux or CI runners?</summary>
+        <div class="details-body">
+          <p>Use <code>update-apps support</code>, <code>--help</code> or <code>doctor</code> on Linux. CI runs mocked tests on macOS and Linux. Installing Mac apps requires macOS.</p>
+        </div>
+      </details>
+    </section>
+    <section id="receipt" class="store" aria-labelledby="receipt-title">
+      <div class="store-main">
+        <span class="store-eyebrow">Optional download &nbsp; / &nbsp; macOS</span>
+        <h2 id="receipt-title">Update Receipt</h2>
+        <p>Show your team what changed without sharing your app list. Compare two successful <code>update-apps --json check</code> files in an offline HTML viewer, then print a one-page PDF.</p>
+        <div class="store-actions">
+          <span class="store-note">Sales are not open yet.</span>
+          <a href="#receipt-sample">See sample ↓</a>
+        </div>
+        <small>Includes the viewer, a quick-start guide and a sample PDF. Keep the raw JSON on your Mac.</small>
+      </div>
+      <figure class="receipt-slip" id="receipt-sample">
+        <figcaption>Update Receipt <span>Demo</span></figcaption>
+        <strong aria-label="14 pending items before, 2 after">14 → 2</strong>
+        <span class="store-eyebrow">Pending items</span>
+        <table aria-label="Example comparison of two checks">
+          <thead><tr><th>Channel</th><th>First</th><th>Second</th></tr></thead>
+          <tbody>
+            <tr><th>Homebrew formulae</th><td>4</td><td>0</td></tr>
+            <tr><th>Homebrew apps</th><td>2</td><td>1</td></tr>
+            <tr><th>Mac App Store</th><td>1</td><td>0</td></tr>
+            <tr><th>Direct apps</th><td>1</td><td>0</td></tr>
+            <tr><th>Agent skills</th><td>5</td><td>1</td></tr>
+            <tr><th>Developer tools</th><td>1</td><td>0</td></tr>
+          </tbody>
+        </table>
+        <small>Example counts only. Fewer pending items do not confirm successful installs.</small>
+      </figure>
+      <div id="coffee" class="coffee">
+        <div>
+          <h3>Buy a coffee</h3>
+          <p>Help fund testing for the next Mac app. The CLI stays free, including its safety checks.</p>
+        </div>
+        <div class="store-actions">
+          <span class="store-note">Tips are not open yet.</span>
+          <a href="https://github.com/mrnamazbek/update-apps" rel="noreferrer">Star on GitHub ↗</a>
+        </div>
+      </div>
+      <small class="store-policy">Purchases and tips go through Gumroad when available. The viewer works locally and runs separately from the updater.</small>
+    </section>
+
+    <section id="support" class="support-panel" aria-labelledby="support-title">
+      <div class="support-copy">
+        <span class="support-kicker">Open source / Fund a feature</span>
+        <h2 id="support-title">Sponsor the next app.</h2>
+        <p>Does your team install the same app by hand every week? Fund a review of its update process. If it passes the safety checks, everyone gets the integration for free.</p>
+        <div class="hero-links">
+          <a class="btn-primary" href="https://www.linkedin.com/in/namazbek-bekzhanov/" rel="noreferrer">Discuss on LinkedIn ↗</a>
+          <a class="btn-ghost" href="https://github.com/mrnamazbek/update-apps/issues/new" rel="noreferrer">Request an app for free</a>
+        </div>
+        <small>GitHub issues are public. Leave out logs and personal details.</small>
+      </div>
+      <div class="brief">
+        <div class="brief-title">
+          <svg aria-hidden="true" viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 12h18v7a8 8 0 0 1-8 8h-2a8 8 0 0 1-8-8zM22 14h2a4 4 0 0 1 0 8h-2M3 29h24M9 8c3-2-3-4 0-6M16 8c3-2-3-4 0-6"/>
+          </svg>
+          <h3>Start a conversation</h3>
+        </div>
+        <p id="support-brief">Hi Namazbek, we install [app] via [method]. Here’s its public download page [URL]. What would it take to support it in update-apps, and what would it cost?</p>
+        <div class="brief-action">
+          <button type="button" class="btn-secondary" command="--copy" commandfor="support-brief">Copy message</button>
+          <span role="status"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p><strong>update-apps</strong> · MIT License · Zero runtime dependencies · Built for predictable macOS maintenance.</p>
+      <p class="footer-meta">Static web interface hosted on Vercel · No telemetry or credential collection.</p>
+    </div>
+  </footer>
+
+  <dialog id="architecture-dialog" closedby="any" aria-labelledby="arch-dialog-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <h2 id="arch-dialog-title">Before you update</h2>
+      </div>
+      <div class="dialog-body">
+        <ol class="pipeline-list">
+          <li><strong>One run at a time.</strong> The update lock keeps two copies of update-apps from installing simultaneously.</li>
+          <li><strong>Skill recovery.</strong> The updater checks recovery records before replacing supported skills.</li>
+          <li><strong>App ownership.</strong> Discovery checks Homebrew and App Store inventories before selecting an updater.</li>
+          <li><strong>Verification.</strong> Direct upgrades such as DuoBar check the download and the signed app before replacement.</li>
+          <li><strong>Final check.</strong> Run <code>update-apps check</code> again after finishing any vendor installers.</li>
+        </ol>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" autofocus class="btn-primary">Close</button>
+      </form>
+    </div>
+  </dialog>
+</body>
+</html>
