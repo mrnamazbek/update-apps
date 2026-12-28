@@ -233,7 +233,7 @@ def _fetch_release(cask, sha256, capture):
     return archive, stamp
 
 
-def _preflight(app, discover, capture, verify, receipt, initial):
+def _preflight(app, discover, capture, verify, receipt, initial, archive=None):
     expected = app["managed_cask"]
     path = Path(app["path"])
     token = app["updater"]
@@ -244,6 +244,10 @@ def _preflight(app, discover, capture, verify, receipt, initial):
         return dict(fresh["managed_cask"])
     if fresh.get("managed_cask") != expected or fresh["updater"] != token:
         raise ValueError("App, release or ownership changed during the run")
+    if archive is not None:
+        selected = Path(capture(["brew", "--cache", "--cask", "homebrew/cask/" + token]).strip())
+        if selected != archive:
+            return dict(expected, status="deferred", reason="Homebrew download changed · retry after rescan")
     before = verify(path, identity, team)
     if before["version"] != expected["installed"] or before.get("app_store"):
         raise ValueError("Installed app changed during the run")
@@ -275,10 +279,14 @@ def apply(app, discover, capture, execute, verify, verbose):
             return stop
         archive, downloaded = _fetch_release(cask, expected["sha256"], capture)
         # A download may take minutes. Recheck ownership, pins and running apps.
-        stop = _preflight(app, discover, capture, verify, receipt, initial)
+        stop = _preflight(app, discover, capture, verify, receipt, initial, archive)
         if stop:
             return stop
-        if _download_stamp(archive) != downloaded:
+        try:
+            final_download = _download_stamp(archive)
+        except FileNotFoundError:
+            final_download = None
+        if final_download != downloaded:
             return dict(expected, status="deferred", reason="Homebrew download changed · retry after rescan")
         code = execute(["brew", "upgrade", "--cask", "--no-ask", "--require-sha", "--no-quit", cask],
                        "Updating " + name, verbose=verbose)

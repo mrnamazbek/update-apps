@@ -459,7 +459,7 @@ def cached_history_revision(path, until):
 def fetch_history_revision(cache, until):
     query = urllib.parse.urlencode({"until": until, "per_page": 1})
     history = read_json("https://api.github.com/repos/" + CATALOG_UPSTREAM + "/commits?" + query)
-    if not isinstance(history, list) or not history or not isinstance(history[0], dict):
+    if not isinstance(history, list) or len(history) != 1 or not isinstance(history[0], dict):
         return ""
     revision = history[0].get("sha")
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -492,15 +492,23 @@ def keep_reviewed_skill_sources(home, owned, snapshots, keep, current):
         raise ValueError("Reviewed skill receipts must contain a JSON object")
     needed = set()
     for physical, (roots, manifest) in owned.items():
-        for name in manifest.get("entries", []):
-            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name.startswith("."):
-                continue
+        if not isinstance(manifest.get("entries"), list):
+            raise ValueError("Missing or invalid catalog entries")
+        for name in manifest["entries"]:
+            # Manifests can include children such as app-builder/templates.
+            if not isinstance(name, str) or not all(
+                    re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part) for part in name.split("/")):
+                raise ValueError("Invalid catalog skill name")
             for root in (*roots, physical):
-                receipt = receipts.get(str(root / name))
-                if (isinstance(receipt, dict)
-                        and all(isinstance(receipt.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", receipt[key])
-                                for key in ("local_digest", "upstream_digest"))):
-                    needed.add((name, receipt["upstream_digest"]))
+                key = str(root / name)
+                if key not in receipts:
+                    continue
+                receipt = receipts[key]
+                if not isinstance(receipt, dict) or not all(
+                        isinstance(receipt.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", receipt[k])
+                        for k in ("local_digest", "upstream_digest")):
+                    raise ValueError("Invalid reviewed skill receipt for " + name)
+                needed.add((name, receipt["upstream_digest"]))
     # Reuse an already-retained source first, and pin only one match otherwise.
     ordered = [current, *sorted(keep - {current}), *sorted(snapshots.keys() - keep)]
     for revision in ordered:
@@ -513,6 +521,26 @@ def keep_reviewed_skill_sources(home, owned, snapshots, keep, current):
             if matched:
                 keep.add(revision)
                 needed -= matched
+    if needed:
+        raise ValueError("Could not verify all customized skill bases")
+
+
+def keep_linked_skill_sources(home, snapshots, keep):
+    # IDE aliases can point straight into a cache, even without a manifest.
+    sources = {path.resolve(): revision for revision, path in snapshots.items()}
+    for relative in ROOTS:
+        root = home / relative
+        if not root.is_dir():
+            continue
+        links = [root]
+        for entry in root.iterdir():
+            if entry.is_symlink():
+                links.append(entry)
+            if (entry / "SKILL.md").is_symlink():
+                links.append(entry / "SKILL.md")
+        for link in links:
+            target = link.resolve()
+            keep.update(sources[p] for p in (target, *target.parents) if p in sources)
 
 
 def finish_catalog_prune(holding, keep):
@@ -530,7 +558,8 @@ def finish_catalog_prune(holding, keep):
     child = holding / ("antigravity-" + revision)
     if set(holding.iterdir()) - {marker, child} or child.is_symlink():
         return ""
-    if child.exists():
+    present = child.exists()
+    if present:
         identity = child.stat()
         if (not child.is_dir() or identity.st_uid != os.getuid()
                 or record["device"] != identity.st_dev or record["inode"] != identity.st_ino):
@@ -538,7 +567,7 @@ def finish_catalog_prune(holding, keep):
         shutil.rmtree(child)
     marker.unlink()
     holding.rmdir()
-    return revision
+    return revision if present else ""
 
 
 def _prune_catalog_snapshots(home, cache, current):
@@ -553,13 +582,17 @@ def _prune_catalog_snapshots(home, cache, current):
         if not owned:
             return {**outcome, "skipped": "No active catalog manifests found"}
         snapshots = {}
+        identities = {}
         interrupted = []
         for path in sorted(cache.iterdir()):
             match = re.fullmatch(r"antigravity-([0-9a-f]{40})", path.name)
             if match and is_catalog_snapshot(path, match[1]):
                 snapshots[match[1]] = path
+                identities[match[1]] = path.lstat()
             elif re.fullmatch(r"\.prune-[a-z0-9_]{8}", path.name):
                 interrupted.append(path)
+        if current not in snapshots:
+            return {**outcome, "skipped": "The current catalog snapshot changed during cleanup"}
         if snapshots.keys() == {current} and not interrupted:
             return outcome
         keep = {current}
@@ -576,8 +609,18 @@ def _prune_catalog_snapshots(home, cache, current):
             if not revision:
                 return {**outcome, "skipped": "Historical catalog baseline unavailable for " + str(roots[0])}
             keep.add(revision)
+        # History lookups may block. Revalidate before touching any cached data.
+        if catalog_manifests(home / relative for relative in ROOTS) != owned:
+            return {**outcome, "skipped": "Skill manifests changed during cleanup"}
         keep_reviewed_skill_sources(home, owned, snapshots, keep, current)
-    except (OSError, ValueError, RuntimeError, AttributeError, TypeError, configparser.Error) as error:
+        keep_linked_skill_sources(home, snapshots, keep)
+        if recovery.exists() or recovery.is_symlink():
+            return {**outcome, "skipped": "A skill recovery journal is pending"}
+        for revision, path in snapshots.items():
+            if not os.path.samestat(identities[revision], path.lstat()) or not is_catalog_snapshot(path, revision):
+                return {**outcome, "skipped": "A catalog snapshot changed during cleanup"}
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError,
+            AttributeError, TypeError, configparser.Error) as error:
         return {**outcome, "skipped": "Could not verify snapshot retention: " + str(error)}
     for holding in interrupted:
         try:
@@ -590,8 +633,10 @@ def _prune_catalog_snapshots(home, cache, current):
         if revision in keep:
             continue
         try:
+            identity = identities[revision]
+            if not os.path.samestat(identity, path.lstat()) or identity.st_uid != os.getuid():
+                return {**outcome, "skipped": "Unexpected snapshot identity or owner"}
             holding = Path(tempfile.mkdtemp(prefix=".prune-", dir=str(cache)))
-            identity = path.stat()
             atomic_json(holding / ".prune.json", {"revision": revision, "device": identity.st_dev, "inode": identity.st_ino})
             # Keep the marker outside the child while deleting its contents.
             path.rename(holding / path.name)
@@ -1077,8 +1122,11 @@ def _catalog_status(home, cache, owned, apply, recovery_issues, *, verbose):
                 results.append({"name": name, "path": key, "status": "update_available", "version": version})
     if apply:
         atomic_json(state_file, state)
-        outcome = _prune_catalog_snapshots(home, cache, revision)
-        if verbose and (outcome["removed"] or outcome["errors"] or outcome.get("skipped")):
+        if any(row["status"] == "action_required" for row in results):
+            outcome = {"removed": [], "errors": [], "skipped": "Keeping sources for unresolved skill updates"}
+        else:
+            outcome = _prune_catalog_snapshots(home, cache, revision)
+        if verbose:
             print("Skill source cache cleanup: " + json.dumps(outcome), file=sys.stderr, flush=True)
     return results, covered
 

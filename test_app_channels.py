@@ -128,6 +128,33 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(any(r["status"] == "deferred" and "download" in r["reason"] for r in data["results"]))
         self.assertFalse(any("--cask" in c for c in self.commands))
 
+    def test_changed_homebrew_cache_selection_defers_upgrade(self):
+        original = self.capture
+
+        def capture(cmd, **kwargs):
+            value = original(cmd, **kwargs)
+            if cmd[:3] == ["brew", "--cache", "--cask"]:
+                self.archive = self.archive.with_name("next-release.zip")
+            return value
+
+        with patch.object(self, "capture", capture):
+            result = self.run_cli()
+        self.assertTrue(any(r["status"] == "deferred" and "download" in r["reason"] for r in result["results"]))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_disappearing_download_defers_upgrade(self):
+        original = self.capture
+
+        def capture(cmd, **kwargs):
+            if self.fetches and cmd[0] == "/bin/ps":
+                self.archive.unlink()
+            return original(cmd, **kwargs)
+
+        with patch.object(self, "capture", capture):
+            result = self.run_cli()
+        self.assertTrue(any(r["status"] == "deferred" and "download" in r["reason"] for r in result["results"]))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
     def test_shared_writable_download_directory_stops_upgrade(self):
         self.archive.parent.chmod(0o777)
         data = self.run_cli()

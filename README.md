@@ -158,10 +158,11 @@ The expanded Homebrew lookup is read-only.
    and its cache directories. It verifies that the file stays the same while
    reading it and compares its SHA-256 with the release selected during the
    scan. A checksum mismatch stops the upgrade.
-3. **Before installation**, it rechecks the release, ownership, signature
-   and running apps. If the cached archive changes during these checks,
-   `update-apps` defers the upgrade. It also checks for changes to the app
-   directory, `Contents/Info.plist` and `INSTALL_RECEIPT.json`.
+3. **Before installation**, it asks Homebrew for the download path again.
+   If Homebrew selects a different path or the verified archive changes or
+   disappears, `update-apps` defers the upgrade. It also rechecks the release,
+   ownership, signature, running apps, app directory, `Contents/Info.plist`
+   and `INSTALL_RECEIPT.json`.
 4. **During installation**, Homebrew receives the specific
    `homebrew/cask/<token>` with `--require-sha` and `--no-quit`. The checks
    do not lock files while Homebrew works. Another updater can still change
@@ -240,16 +241,35 @@ Successful replacements retain recovery copies under
 journals are stored beside them in `skills-state.json` and `skill-recovery.json`.
 If a replacement is interrupted mid-move, the next `skills update` recovers or
 flags conflicting targets without overwriting custom edits. Shared IDE skill
-directories are recorded at their physical path for recovery. Immutable source
-snapshots are cached under `~/Library/Caches/update-apps/skills/`. No tokens or
-skill contents are uploaded. First checks can take longer while source snapshots
-are fetched. `update-apps` and `update-apps skills update` automatically remove
-obsolete catalog snapshots after checking which ones are still needed. The
-current release, historical baselines used by active manifests or reviewed local
-changes, and rollback copies are retained. Cleanup waits for concurrent catalog
-checks. During an update, the tool can recover a missing history record from
-the official catalog repository and defer cleanup if it cannot verify the
-required baseline.
+directories are recorded at their physical path for recovery.
+
+#### Automatic snapshot cleanup
+
+The first check may take longer while `update-apps` caches source snapshots
+in `~/Library/Caches/update-apps/skills/`. No tokens or skill contents are
+uploaded. Read-only checks never remove snapshots.
+
+During `update-apps` or `update-apps skills update`, cleanup waits for active
+catalog checks. It keeps the current release, the earlier versions needed to
+merge local edits, and snapshots linked from IDE skill directories. Rollback
+copies stay in the separate backup directory.
+
+Cleanup waits if a catalog update needs attention, recovery is pending, or
+the updater cannot verify which versions to keep. It retries an interrupted
+GitHub history request once. If the history is still unavailable, the next
+update can try again.
+
+To see what cleanup did, run `update-apps skills update --verbose`. This
+command also installs available skill updates. When the catalog is active,
+look for a line like this on standard error.
+
+```text
+Skill source cache cleanup: {"removed": [], "errors": []}
+```
+
+This example means cleanup ran and had nothing to remove. A `skipped` field
+explains why cleanup waited. Use `update-apps skills check --verbose` to
+inspect skill conflicts without installing anything.
 
 #### Selected GitHub skills
 

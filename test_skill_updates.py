@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -236,6 +237,122 @@ class SkillUpdatesTests(unittest.TestCase):
         self.assertTrue(alias.is_symlink())
         self.assertTrue(history.is_file())
         self.assertEqual((backup / "SKILL.md").read_text(), "user backup")
+
+    def test_cleanup_retries_history_and_logs_only_actual_removals(self):
+        self.catalog_fixture("new")
+        current = self.cached_snapshot("a" * 40, "new")
+        baseline = self.cached_snapshot("b" * 40)
+        stale = self.cached_snapshot("c" * 40)
+        interrupted = http.client.IncompleteRead(b"[")
+        good = io.BytesIO(json.dumps([{"sha": "b" * 40}]).encode())
+        log = io.StringIO()
+        with patch.object(skills, "catalog_release", return_value=("1.2.3", "a" * 40)), \
+                patch.object(skills.urllib.request, "urlopen", side_effect=[interrupted, good]) as get, \
+                patch.object(sys, "stderr", log):
+            for _ in range(2):
+                result = skills.manage("update", self.home, verbose=True)
+                self.assertEqual(result["results"][0]["status"], "current")
+        self.assertEqual(get.call_count, 2)
+        reports = [json.loads(line.split(": ", 1)[1]) for line in log.getvalue().splitlines()
+                   if line.startswith("Skill source cache cleanup: ")]
+        self.assertEqual(reports, [{"removed": ["c" * 40], "errors": []}, {"removed": [], "errors": []}])
+        self.assertTrue(current.is_dir() and baseline.is_dir())
+        self.assertFalse(stale.exists())
+
+    def test_cleanup_skips_incomplete_or_ambiguous_history(self):
+        self.catalog_fixture()
+        current = self.cached_snapshot("a" * 40)
+        stale = self.cached_snapshot("c" * 40)
+        with patch.object(skills.urllib.request, "urlopen", side_effect=http.client.IncompleteRead(b"[")) as get:
+            outcome = skills._prune_catalog_snapshots(self.home, current.parent, "a" * 40)
+            self.assertEqual(get.call_count, 2)
+            self.assertIn("skipped", outcome)
+        with patch.object(skills, "read_json", return_value=[{"sha": "b" * 40}, {"sha": "c" * 40}]):
+            self.assertIn("skipped", skills._prune_catalog_snapshots(self.home, current.parent, "a" * 40))
+        self.assertTrue(stale.is_dir())
+        self.assertFalse(list(current.parent.glob("history-*")))
+
+    def test_cleanup_rechecks_recovery_after_history_lookup(self):
+        self.catalog_fixture()
+        current = self.cached_snapshot("a" * 40)
+        stale = self.cached_snapshot("c" * 40)
+
+        def lookup(url):
+            skills.atomic_json(skills.skill_recovery_file(self.home), {"pending": "repair"})
+            return catalog_json(url)
+        with patch.object(skills, "read_json", side_effect=lookup):
+            outcome = skills._prune_catalog_snapshots(self.home, current.parent, "a" * 40)
+        self.assertIn("recovery", outcome["skipped"])
+        self.assertTrue(stale.is_dir())
+
+    def test_cleanup_keeps_linked_skills_and_ignores_empty_holding(self):
+        self.catalog_fixture()
+        current = self.cached_snapshot("a" * 40)
+        linked = self.cached_snapshot("c" * 40, "linked")
+        root = self.home / ".claude/skills"
+        root.mkdir(parents=True)
+        (root / "alias").symlink_to(linked / "skills/example")
+        holding = current.parent / ".prune-abcdefgh"
+        skills.atomic_json(holding / ".prune.json", {"revision": "d" * 40, "device": 1, "inode": 2})
+        with patch.object(skills, "read_json", side_effect=catalog_json):
+            self.assertEqual(skills.prune_catalog_snapshots(self.home), {"removed": [], "errors": []})
+        self.assertFalse(holding.exists())
+        self.assertEqual((root / "alias/SKILL.md").read_text(), "linked")
+
+    def test_update_keeps_merge_sources_on_conflict(self):
+        root, _, _ = self.catalog_fixture("my edits")
+        self.cached_snapshot("a" * 40, "new")
+        self.cached_snapshot("b" * 40)
+        stale = self.cached_snapshot("c" * 40)
+        with patch.object(skills, "read_json", side_effect=catalog_json):
+            result = skills.manage("update", self.home)["results"][0]
+        self.assertEqual(result["status"], "action_required")
+        self.assertTrue(stale.is_dir())
+        self.assertEqual((root / "example/SKILL.md").read_text(), "my edits")
+
+    def test_cleanup_keeps_snapshot_changed_during_history_lookup(self):
+        self.catalog_fixture()
+        current = self.cached_snapshot("a" * 40)
+        stale = self.cached_snapshot("c" * 40)
+
+        def lookup(url):
+            (stale / ".complete").unlink()
+            return catalog_json(url)
+
+        with patch.object(skills, "read_json", side_effect=lookup):
+            outcome = skills._prune_catalog_snapshots(self.home, current.parent, "a" * 40)
+        self.assertEqual(outcome["removed"], [])
+        self.assertTrue(stale.is_dir())
+
+    def test_cleanup_retains_nested_catalog_base_and_rejects_parent_paths(self):
+        root, _, _ = self.catalog_fixture()
+        manifest = root / ".antigravity-install-manifest.json"
+        nested = "app-builder/templates"
+        self.cached_snapshot("a" * 40)
+        reviewed = self.cached_snapshot("b" * 40)
+        base = self.skill(reviewed / "skills" / nested, "template")
+        stale = self.cached_snapshot("c" * 40)
+        skills.atomic_json(self.home / ".local/state/update-apps/skills-customized.json", {
+            str(root / nested): {"local_digest": "f" * 64, "upstream_digest": skills.digest_tree(base)}})
+        with patch.object(skills, "read_json", side_effect=catalog_json):
+            skills.atomic_json(manifest, {"entries": ["../other"]})
+            self.assertIn("skipped", skills.prune_catalog_snapshots(self.home))
+            self.assertTrue(stale.is_dir())
+            skills.atomic_json(manifest, {"entries": [nested]})
+            self.assertEqual(skills.prune_catalog_snapshots(self.home), {"removed": ["c" * 40], "errors": []})
+        self.assertTrue(base.is_dir())
+
+    def test_cleanup_skips_unverified_custom_base(self):
+        root, _, _ = self.catalog_fixture("local edits")
+        self.cached_snapshot("a" * 40, "new")
+        stale = self.cached_snapshot("c" * 40)
+        receipt = self.home / ".local/state/update-apps/skills-customized.json"
+        with patch.object(skills, "read_json", side_effect=catalog_json):
+            for digest in ("invalid", "f" * 64):
+                skills.atomic_json(receipt, {str(root / "example"): {
+                    "local_digest": skills.digest_tree(root / "example"), "upstream_digest": digest}})
+                self.assertIn("skipped", skills.prune_catalog_snapshots(self.home))
+                self.assertTrue(stale.is_dir())
 
     def test_prune_keeps_snapshots_with_unknown_baseline_or_pending_recovery(self):
         root, _, _ = self.catalog_fixture()
