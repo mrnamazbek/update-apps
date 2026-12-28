@@ -3,12 +3,14 @@
 import configparser
 import contextlib
 import hashlib
+import http.client
 import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -60,12 +62,24 @@ def run(command, timeout=180, *, verbose=False, capture_stdout=False, extra_env=
     return result.stdout or ""
 
 
+def _read_metadata(request, limit):
+    # Retry an interrupted GET from byte zero. Keep TLS and HTTP errors intact.
+    interrupted = (http.client.IncompleteRead, TimeoutError, socket.timeout)
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.read(limit + 1)
+        except (*interrupted, urllib.error.URLError) as error:
+            cause = getattr(error, "reason", error)
+            if attempt or not isinstance(cause, interrupted):
+                raise
+
+
 def read_json(url):
     request = urllib.request.Request(url, headers={"User-Agent": "mac-update-apps"})
     limit = 4 * 1024 * 1024
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read(limit + 1)
+        data = _read_metadata(request, limit)
     except urllib.error.HTTPError as error:
         endpoint = urllib.parse.urlsplit(url)
         if (endpoint.scheme != "https" or endpoint.netloc != "api.github.com"

@@ -116,6 +116,35 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(any(r.get("status") == "failed" and "checksum" in r["reason"] for r in result["results"]))
         self.assertFalse(any("--cask" in c for c in self.commands))
 
+    def test_changed_download_is_deferred_after_second_preflight(self):
+        original = self.capture
+        def capture(cmd, **kwargs):
+            if self.fetches and cmd[0] == "/bin/ps":
+                self.archive.write_bytes(b"new download")
+            return original(cmd, **kwargs)
+
+        with patch.object(self, "capture", capture):
+            data = self.run_cli()
+        self.assertTrue(any(r["status"] == "deferred" and "download" in r["reason"] for r in data["results"]))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_shared_writable_download_directory_stops_upgrade(self):
+        self.archive.parent.chmod(0o777)
+        data = self.run_cli()
+        self.assertIn("failed", [r["status"] for r in data["results"]])
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_receipt_change_during_final_verification_is_reported(self):
+        original = app.app_channels._check_receipt
+        def check(receipt, version, *args):
+            original(receipt, version, *args)
+            if version == self.cask["version"]:
+                receipt.write_text(receipt.read_text() + "\n")
+
+        with patch.object(app.app_channels, "_check_receipt", side_effect=check):
+            data = self.run_cli()
+        self.assertTrue(any(r["status"] == "failed" and "changed" in r["reason"] for r in data["results"]))
+
     def test_fetch_rechecks_ownership_and_running_apps(self):
         original = self.capture
         for change in ("owner", "open", "digest"):

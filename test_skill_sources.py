@@ -1,16 +1,36 @@
+import http.client
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import skill_sources as provider
 import skill_updates as skills
 
 
 class GitHubMetadataTests(unittest.TestCase):
+    def test_incomplete_metadata_or_timeout_retries_one_read(self):
+        url = "https://api.github.com/repos/owner/repo/commits/main"
+        for error in (http.client.IncompleteRead(b"partial"), URLError(TimeoutError()), TimeoutError()):
+            with self.subTest(error=error), patch.object(skills.urllib.request, "urlopen",
+                    side_effect=[error, io.BytesIO(b'{"id":1}')]) as fetch:
+                self.assertEqual(skills.read_json(url), {"id": 1})
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_metadata_retry_is_bounded_and_respects_other_failures(self):
+        url = "https://api.github.com/repos/owner/repo/commits/main"
+        for error, count in ((TimeoutError(), 2), (URLError("certificate verification failed"), 1),
+                             (HTTPError(url, 403, "forbidden", {}, None), 1)):
+            with self.subTest(error=error), patch.object(skills.urllib.request, "urlopen",
+                    side_effect=error) as fetch, patch.object(skills, "run") as run:
+                with self.assertRaises(type(error)):
+                    skills.read_json(url)
+                self.assertEqual(fetch.call_count, count)
+                run.assert_not_called()
+
     def test_read_only_gh_fallback_for_exhausted_public_quota(self):
         endpoint = "https://api.github.com/repos/owner/repo/commits?per_page=1"
         quota_error = HTTPError(endpoint, 403, "rate limit exceeded", {"X-RateLimit-Remaining": "0"}, None)

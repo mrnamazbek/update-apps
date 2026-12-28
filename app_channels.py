@@ -179,24 +179,36 @@ def plan(app, cask, root, room, newer, capture):
     return row
 
 
+def _file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _path_stamp(item, *, directory=False):
+    if not item.is_absolute() or item.resolve(strict=True) != item:
+        raise ValueError("Unexpected path during Homebrew verification")
+    info = item.lstat()
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected_type(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
+        raise ValueError("Unexpected Homebrew file type, owner or permissions")
+    if info.st_mode & stat.S_IWGRP and grp.getgrgid(info.st_gid).gr_name not in ("admin", "wheel", "root"):
+        raise ValueError("Unexpected writable group on Homebrew path")
+    if directory:
+        # Ignore unrelated changes to other apps and cached downloads.
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+    return _file_stamp(info)
+
+
 def _installation_stamp(path, receipt):
     """Detect local changes during preflight. Homebrew owns the subsequent move."""
-    stamp = []
     plist = path / "Contents/Info.plist"
-    for item in (path.parent, path, plist.parent, plist,
-                 receipt.parents[2], receipt.parents[1], receipt.parent, receipt):
-        if not item.is_absolute() or item.resolve(strict=True) != item:
-            raise ValueError("Unexpected app or receipt path")
-        info = item.lstat()
-        expected_type = stat.S_ISREG if item in (plist, receipt) else stat.S_ISDIR
-        if not expected_type(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
-            raise ValueError("Unexpected app or receipt type, owner or permissions")
-        if info.st_mode & stat.S_IWGRP and grp.getgrgid(info.st_gid).gr_name not in ("admin", "wheel", "root"):
-            raise ValueError("Unexpected writable group on app or receipt path")
-        stamp.append((info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid))
-        if item in (path, plist, receipt):
-            stamp.append((info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return stamp
+    directories = (path.parent, path, plist.parent, receipt.parents[2], receipt.parents[1], receipt.parent)
+    return (tuple(_path_stamp(p, directory=True) for p in directories),
+            _file_stamp(path.lstat()), _path_stamp(plist), _path_stamp(receipt))
+
+
+def _download_stamp(archive):
+    return (_path_stamp(archive.parent.parent, directory=True),
+            _path_stamp(archive.parent, directory=True), _path_stamp(archive))
 
 
 def _fetch_release(cask, sha256, capture):
@@ -206,14 +218,19 @@ def _fetch_release(cask, sha256, capture):
     archive = Path(capture(["brew", "--cache", "--cask", cask]).strip())
     if not cache.is_absolute() or archive.parent != cache / "downloads" or archive.resolve(strict=True) != archive:
         raise ValueError("Unexpected Homebrew download path")
+    stamp = _download_stamp(archive)
     digest = hashlib.sha256()
     with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Expected a regular Homebrew download")
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _file_stamp(opened) != stamp[-1]:
+            raise ValueError("Homebrew download changed before verification")
         while block := stream.read(1024 * 1024):
             digest.update(block)
+        if _file_stamp(os.fstat(stream.fileno())) != stamp[-1]:
+            raise ValueError("Homebrew download changed during verification")
     if digest.hexdigest() != sha256.lower():
         raise ValueError("Homebrew download checksum differs from the selected release")
+    return archive, stamp
 
 
 def _preflight(app, discover, capture, verify, receipt, initial):
@@ -256,18 +273,22 @@ def apply(app, discover, capture, execute, verify, verbose):
         stop = _preflight(app, discover, capture, verify, receipt, initial)
         if stop:
             return stop
-        _fetch_release(cask, expected["sha256"], capture)
+        archive, downloaded = _fetch_release(cask, expected["sha256"], capture)
         # A download may take minutes. Recheck ownership, pins and running apps.
         stop = _preflight(app, discover, capture, verify, receipt, initial)
         if stop:
             return stop
+        if _download_stamp(archive) != downloaded:
+            return dict(expected, status="deferred", reason="Homebrew download changed · retry after rescan")
         code = execute(["brew", "upgrade", "--cask", "--no-ask", "--require-sha", "--no-quit", cask],
                        "Updating " + name, verbose=verbose)
         if code:
             raise RuntimeError(f"Homebrew upgrade exited {code}")
-        _installation_stamp(path, receipt)
+        installed = _installation_stamp(path, receipt)
         _check_receipt(receipt, expected["release"], path, room, identity)
         after = verify(path, identity, team)
+        if _installation_stamp(path, receipt) != installed:
+            raise RuntimeError("App or receipt changed during final verification")
         if after["version"] != expected["latest"] or after.get("app_store"):
             raise RuntimeError("Could not verify installed release")
         return dict(expected, status="updated", update_available=False, version=after["version"],

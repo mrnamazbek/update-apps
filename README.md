@@ -154,23 +154,28 @@ The expanded Homebrew lookup is read-only.
    belongs to the selected official cask. It checks the receipt, helper links,
    file ownership and permissions, bundle ID, signing team and Gatekeeper
    assessment. An open app waits until a later run.
-2. **After downloading**, it compares the cached file's SHA-256 with the
-   release selected during the scan. A mismatch stops the upgrade. It then
-   rechecks the release, ownership, signature and running apps. If the app
-   directory, `Contents/Info.plist` or `INSTALL_RECEIPT.json` changed during
-   these checks, the upgrade may be deferred.
-3. **During installation**, Homebrew receives the specific
+2. **After downloading**, it checks ownership and permissions on the archive
+   and its cache directories. It verifies that the file stays the same while
+   reading it and compares its SHA-256 with the release selected during the
+   scan. A checksum mismatch stops the upgrade.
+3. **Before installation**, it rechecks the release, ownership, signature
+   and running apps. If the cached archive changes during these checks,
+   `update-apps` defers the upgrade. It also checks for changes to the app
+   directory, `Contents/Info.plist` and `INSTALL_RECEIPT.json`.
+4. **During installation**, Homebrew receives the specific
    `homebrew/cask/<token>` with `--require-sha` and `--no-quit`. The checks
    do not lock files while Homebrew works. Another updater can still change
    the app after the last check.
-4. **After installation**, `update-apps` checks the app's version and
+5. **After installation**, `update-apps` checks the app's version and
    signature again and verifies the exact release in the Homebrew receipt.
-   If verification fails, inspect the installed app before retrying.
+   If the app or receipt changes during this final check, the result is
+   `failed`. The new version may already be installed. Run `update-apps check`
+   to rescan before retrying.
 
 | Result | What to do |
 | --- | --- |
 | `current` | The installed version already matches or exceeds the target. |
-| `deferred` | Close the app or let the other updater finish. Run `update-apps check` to rescan, then `update-apps` to retry. |
+| `deferred` | Close the app or wait for the other update or download to finish. Run `update-apps check`, then `update-apps` to retry. |
 | `pinned` | The Homebrew pin is respected. |
 | `action_required` or `failed` | Read the reason before retrying. The command returns a nonzero exit code. |
 | Newer version listed for another channel | Check the app's own updater. Its rollout may differ from Homebrew's. |
@@ -271,6 +276,11 @@ Use `"track": "latest-release"` in place of `ref` to follow published stable
 GitHub releases. `"ref": "HEAD"` follows the repository's default branch, and
 a commit SHA keeps the skill pinned. A missing release leaves the installed
 skill intact and is reported for review.
+
+If a GitHub metadata request times out or the HTTP client reports an
+incomplete response, `update-apps` retries that read once from the start.
+Certificate failures and access denials do not trigger this retry. If the
+source still cannot be verified, the installed skill stays in place.
 
 `skills check` previews changes. `skills update` and the unified updater resolve
 the configured source to a commit and verify the files before updating the
