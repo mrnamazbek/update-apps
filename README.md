@@ -148,17 +148,24 @@ The file selects existing installations. It does not install missing apps
 or create a schedule. Each selected token is excluded from the bulk upgrade.
 The expanded Homebrew lookup is read-only.
 
-Before a targeted upgrade, the tool checks the official cask, receipt, app
-path, bundle ID, signing team, Gatekeeper assessment and available release.
-It also checks that the app is closed and compares filesystem metadata for
-the app directory, its `Contents/Info.plist` and Homebrew's
-`INSTALL_RECEIPT.json` at the start and end of these checks. If the metadata
-changes, the tool defers that app and skips its Homebrew upgrade.
+**What happens during an upgrade**
 
-A missing file, a redirected path, an unexpected owner or a world-writable
-file or app directory stops the upgrade. The checks do not lock the files.
-Another updater can still change the app after the final check. Once
-Homebrew finishes, `update-apps` verifies the signature and version again.
+1. **Before downloading**, `update-apps` checks that the app is closed and
+   belongs to the selected official cask. It checks the receipt, helper links,
+   file ownership and permissions, bundle ID, signing team and Gatekeeper
+   assessment. An open app waits until a later run.
+2. **After downloading**, it compares the cached file's SHA-256 with the
+   release selected during the scan. A mismatch stops the upgrade. It then
+   rechecks the release, ownership, signature and running apps. If the app
+   directory, `Contents/Info.plist` or `INSTALL_RECEIPT.json` changed during
+   these checks, the upgrade may be deferred.
+3. **During installation**, Homebrew receives the specific
+   `homebrew/cask/<token>` with `--require-sha` and `--no-quit`. The checks
+   do not lock files while Homebrew works. Another updater can still change
+   the app after the last check.
+4. **After installation**, `update-apps` checks the app's version and
+   signature again and verifies the exact release in the Homebrew receipt.
+   If verification fails, inspect the installed app before retrying.
 
 | Result | What to do |
 | --- | --- |

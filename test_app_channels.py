@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -27,11 +28,17 @@ class ChannelTests(unittest.TestCase):
         self.room = self.home / "Caskroom"
         self.receipt = self.room / "claude/.metadata/INSTALL_RECEIPT.json"
         self.receipt.parent.mkdir(parents=True)
+        self.archive = self.home / "downloads/claude.zip"
+        self.archive.parent.mkdir()
+        self.archive.write_bytes(b"release")
+        self.fetches = []
         self.cask = dict(token="claude", full_token="claude", tap="homebrew/cask",
                          artifacts=[{"app": ["Claude.app"]}], auto_updates=True,
-                         version="2.0,abcdef", installed="0.8", sha256="a"*64, outdated=True)
+                         version="2.0,abcdef", installed="0.8", outdated=True,
+                         sha256=hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.previous = dict(source=dict(tap="homebrew/cask", version="0.8"),
-                             uninstall_artifacts=self.cask["artifacts"], uninstall_flight_blocks=False)
+                             installed_on_request=True, uninstall_artifacts=self.cask["artifacts"],
+                             uninstall_flight_blocks=False)
         self.receipt.write_text(json.dumps(self.previous))
         self.info = dict(name="Claude", bundle_id="com.anthropic.claudefordesktop",
                          version="1.0", path=str(self.path), app_store=False)
@@ -46,6 +53,13 @@ class ChannelTests(unittest.TestCase):
             return str(self.room)
         if cmd[:2] == ["brew", "info"]:
             return json.dumps({"casks": [self.cask]})
+        if cmd == ["brew", "fetch", "--cask", "homebrew/cask/claude"]:
+            self.fetches.append(cmd)
+            return ""
+        if cmd == ["brew", "--cache"]:
+            return str(self.home)
+        if cmd == ["brew", "--cache", "--cask", "homebrew/cask/claude"]:
+            return str(self.archive)
         if cmd[0] == "/bin/ps":
             return self.processes
         if cmd[1] == "outdated":
@@ -54,13 +68,17 @@ class ChannelTests(unittest.TestCase):
             return "[]"
         raise AssertionError(cmd)
 
-    def run_cli(self, check=False, post_version="2.0", fail=False):
+    def run_cli(self, check=False, post_version="2.0", fail=False, write_receipt=True):
         def execute(cmd, *args, **kwargs):
             self.commands.append(cmd)
-            if "claude" in cmd:
+            if "--cask" in cmd:
                 if fail:
                     return 1
                 self.info["version"] = post_version
+                if write_receipt:
+                    self.cask["installed"] = self.cask["version"]
+                    source = dict(tap=self.cask["tap"], version=self.cask["version"])
+                    self.receipt.write_text(json.dumps(dict(self.previous, source=source)))
             return 0
 
         with patch.object(app, "app_info", side_effect=lambda p: dict(self.info)), \
@@ -74,6 +92,7 @@ class ChannelTests(unittest.TestCase):
     def test_preview_and_single_upgrade_no_duplicate_when_receipt_stale(self):
         data = self.run_cli(check=True)
         self.assertEqual(self.commands, [])
+        self.assertEqual(self.fetches, [])
         self.assertFalse(data["vendor_managed"])
         self.assertEqual(sum(bool(c.get("update_available")) for c in data["checks"]), 1)
         self.assertFalse(data["checks"][0]["outdated"]["casks"])
@@ -81,12 +100,72 @@ class ChannelTests(unittest.TestCase):
             result = self.run_cli()
             self.assertIn(("Claude", status), [(x["name"], x["status"]) for x in result["results"]])
         self.assertEqual([c for c in self.commands if "--cask" in c],
-                         [["brew", "upgrade", "--cask", "--no-ask", "claude"]])
+                         [["brew", "upgrade", "--cask", "--no-ask", "--require-sha",
+                           "--no-quit", "homebrew/cask/claude"]])
+        self.assertEqual(len(self.fetches), 1)
 
     def test_open_app_waits_no_kill(self):
         self.processes = str(self.path / "Contents/MacOS/Claude") + "\n"
         self.assertIn("deferred", [i["status"] for i in self.run_cli()["results"]])
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+        self.assertEqual(self.fetches, [])
+
+    def test_download_must_match_selected_release(self):
+        self.archive.write_bytes(b"different")
+        result = self.run_cli()
+        self.assertTrue(any(r.get("status") == "failed" and "checksum" in r["reason"] for r in result["results"]))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_fetch_rechecks_ownership_and_running_apps(self):
+        original = self.capture
+        for change in ("owner", "open", "digest"):
+            def capture(cmd, **kwargs):
+                if cmd[:2] == ["brew", "fetch"]:
+                    if change == "owner":
+                        self.store = [{"bundleID": self.info["bundle_id"]}]
+                    elif change == "open":
+                        self.processes = str(self.path / "Contents/MacOS/Claude")
+                    else:
+                        self.cask["sha256"] = "b" * 64
+                return original(cmd, **kwargs)
+
+            with self.subTest(change=change), patch.object(self, "capture", capture):
+                self.processes = "/sbin/launchd"
+                self.store = []
+                data = self.run_cli()
+                self.assertTrue(any(r["status"] in ("failed", "deferred") for r in data["results"]))
+                self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_allowed_helper_and_receipt(self):
+        helper = self.path / "Contents/cli"
+        helper.write_text("helper")
+        link = self.home / "bin/cli"
+        link.parent.mkdir()
+        link.symlink_to(helper)
+        self.cask["artifacts"].append({"binary": [str(helper)]})
+        self.receipt.write_text(json.dumps(self.previous))
+        self.assertIn("updated", [r["status"] for r in self.run_cli()["results"]])
+
+    def test_success_requires_receipt_for_exact_build(self):
+        self.previous["source"]["version"] = self.cask["installed"] = "2.0,previous"
+        self.receipt.write_text(json.dumps(self.previous))
+        data = self.run_cli(write_receipt=False)
+        self.assertTrue(any(r.get("status") == "failed" and "receipt" in r["reason"] for r in data["results"]))
+
+    def test_helper_must_resolve_inside_contents(self):
+        helper = self.path / "Contents/cli"
+        helper.symlink_to(self.archive)
+        link = self.home / "bin/cli"
+        link.parent.mkdir()
+        link.symlink_to(helper)
+        self.cask["artifacts"].append({"binary": [str(helper)]})
+        self.assertIn("action_required", [r["status"] for r in self.run_cli()["results"]])
+        self.assertFalse(self.fetches)
+
+    def test_unexpected_receipt_directory_permissions_stop_before_fetch(self):
+        self.receipt.parent.chmod(0o777)
+        self.assertIn("failed", [r["status"] for r in self.run_cli()["results"]])
+        self.assertFalse(self.fetches)
 
     def test_failed_or_noop_cannot_report_success(self):
         for fail in (True, False):
@@ -95,7 +174,7 @@ class ChannelTests(unittest.TestCase):
     def test_store_owns_bundle(self):
         self.store = [{"bundleID": self.info["bundle_id"]}]
         self.run_cli()
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_block_on_changed_owner_pin_or_installer(self):
         for changes in [dict(tap="other/tap"), dict(sha256="no_check"), dict(pinned=True),
@@ -103,7 +182,7 @@ class ChannelTests(unittest.TestCase):
                         dict(artifacts=[{"app": ["Claude.app"]}, {"uninstall": [{"quit": "other"}]}])]:
             with self.subTest(changes=changes), patch.dict(self.cask, changes):
                 self.run_cli()
-                self.assertFalse(any("claude" in c for c in self.commands))
+                self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_receipt_hooks_and_identity_change_block(self):
         self.receipt.write_text(json.dumps(dict(self.previous, uninstall_flight_blocks=True)))
@@ -111,24 +190,24 @@ class ChannelTests(unittest.TestCase):
         self.info["bundle_id"] = "com.example.wrong"
         self.receipt.write_text(json.dumps(self.previous))
         self.run_cli()
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_exclusions_take_precedence(self):
         self.config.with_name("excluded-casks.txt").write_text("claude\n")
         self.run_cli()
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_no_config_uses_only_native_channel(self):
         self.config.unlink()
         data = self.run_cli()
         self.assertEqual([r["name"] for r in data["vendor_managed"]], ["Claude"])
         self.assertIn("Claude", app.app_channels.native_notice(data))
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_newer_installed_bundle_never_downgrades(self):
         self.info["version"] = "3.0"
         self.assertIn("current", [r["status"] for r in self.run_cli()["results"]])
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_gatekeeper_rejection_does_not_run_brew_upgrade(self):
         with patch.object(app, "capture", side_effect=self.capture), \
@@ -176,7 +255,7 @@ class ChannelTests(unittest.TestCase):
         preview = self.run_cli(check=True)
         self.assertTrue(preview["errors"])
         self.assertIn("action_required", [r["status"] for r in self.run_cli()["results"]])
-        self.assertFalse(any("claude" in c for c in self.commands))
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_ambiguous_target_blocks_both_casks_in_either_order(self):
         other = dict(self.cask, token="other", full_token="other", auto_updates=False)

@@ -1,5 +1,7 @@
 """Opt-in, single-app Homebrew upgrades and native update channel hints."""
 
+import grp
+import hashlib
 import json
 import os
 import re
@@ -110,15 +112,28 @@ def _artifacts(items, path, prefix, identity):
                 raise ValueError("Unexpected helper options")
             name = options[0]["target"] if options else Path(source).name
             if (not TOKEN.fullmatch(name) or path / "Contents" not in Path(source).parents
-                    or ".." in Path(source).parts):
+                    or ".." in Path(source).parts
+                    or path / "Contents" not in Path(source).resolve().parents):
                 raise ValueError("Unexpected helper binary")
             link = prefix / "bin" / name
             if Path(item.get("target", link)) != link:
                 raise ValueError("Unexpected helper location")
-            if os.path.lexists(link) and (not link.is_symlink() or link.resolve() != Path(source).resolve()):
+            if os.path.lexists(link) and (not link.is_symlink() or not link.is_file()
+                                            or link.resolve() != Path(source).resolve()):
                 raise ValueError("Another tool owns the helper link")
             continue
         raise ValueError("Additional installer actions require manual review")
+
+
+def _check_receipt(receipt, version, path, room, identity):
+    if not room.is_absolute() or receipt.resolve() != receipt:
+        raise ValueError("Unexpected receipt path")
+    tab = json.loads(receipt.read_text())
+    if (tab["source"]["tap"] != "homebrew/cask" or tab["source"]["version"] != version
+            or tab.get("uninstall_flight_blocks") is not False or tab.get("installed_as_dependency")
+            or tab.get("installed_on_request") is not True):
+        raise ValueError("Unexpected receipt or uninstall hooks")
+    _artifacts(tab["uninstall_artifacts"], path, room.parent, identity)
 
 
 def plan(app, cask, root, room, newer, capture):
@@ -140,15 +155,8 @@ def plan(app, cask, root, room, newer, capture):
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", str(cask.get("sha256", "")))):
             raise ValueError("Disabled, deprecated or unverified cask")
         receipt = room / token / ".metadata/INSTALL_RECEIPT.json"
-        if not room.is_absolute() or receipt.resolve() != receipt:
-            raise ValueError("Unexpected receipt path")
-        old = json.loads(receipt.read_text())
-        if (old["source"]["tap"] != "homebrew/cask" or old["source"]["version"] != cask["installed"]
-                or old.get("uninstall_flight_blocks") is not False or old.get("installed_as_dependency")
-                or old.get("installed_on_request") is False):
-            raise ValueError("Unexpected receipt or uninstall hooks")
-        for items in (cask["artifacts"], old["uninstall_artifacts"]):
-            _artifacts(items, path, room.parent, identity)
+        _check_receipt(receipt, cask["installed"], path, room, identity)
+        _artifacts(cask["artifacts"], path, room.parent, identity)
         latest = cask["version"].split(",")[0]
         if token == "utm":
             latest = re.sub(r"-\d+$", "", latest)
@@ -174,15 +182,62 @@ def plan(app, cask, root, room, newer, capture):
 def _installation_stamp(path, receipt):
     """Detect local changes during preflight. Homebrew owns the subsequent move."""
     stamp = []
-    for item in (path, path / "Contents/Info.plist", receipt):
+    plist = path / "Contents/Info.plist"
+    for item in (path.parent, path, plist.parent, plist,
+                 receipt.parents[2], receipt.parents[1], receipt.parent, receipt):
         if not item.is_absolute() or item.resolve(strict=True) != item:
             raise ValueError("Unexpected app or receipt path")
         info = item.lstat()
-        expected_type = stat.S_ISDIR if item == path else stat.S_ISREG
+        expected_type = stat.S_ISREG if item in (plist, receipt) else stat.S_ISDIR
         if not expected_type(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
             raise ValueError("Unexpected app or receipt type, owner or permissions")
-        stamp.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        if info.st_mode & stat.S_IWGRP and grp.getgrgid(info.st_gid).gr_name not in ("admin", "wheel", "root"):
+            raise ValueError("Unexpected writable group on app or receipt path")
+        stamp.append((info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid))
+        if item in (path, plist, receipt):
+            stamp.append((info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     return stamp
+
+
+def _fetch_release(cask, sha256, capture):
+    """Check the actual download against the digest selected by the inventory."""
+    capture(["brew", "fetch", "--cask", cask], timeout=900)
+    cache = Path(capture(["brew", "--cache"]).strip())
+    archive = Path(capture(["brew", "--cache", "--cask", cask]).strip())
+    if not cache.is_absolute() or archive.parent != cache / "downloads" or archive.resolve(strict=True) != archive:
+        raise ValueError("Unexpected Homebrew download path")
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Expected a regular Homebrew download")
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    if digest.hexdigest() != sha256.lower():
+        raise ValueError("Homebrew download checksum differs from the selected release")
+
+
+def _preflight(app, discover, capture, verify, receipt, initial):
+    expected = app["managed_cask"]
+    path = Path(app["path"])
+    token = app["updater"]
+    _, identity, team = PROFILES[token]
+    fresh, = [a for a in discover(include_formulae=False)["apps"] if a["path"] == app["path"]]
+    if (fresh.get("managed_cask", {}).get("status") == "current"
+            and fresh["updater"] == token and fresh["bundle_id"] == identity):
+        return dict(fresh["managed_cask"])
+    if fresh.get("managed_cask") != expected or fresh["updater"] != token:
+        raise ValueError("App, release or ownership changed during the run")
+    before = verify(path, identity, team)
+    if before["version"] != expected["installed"] or before.get("app_store"):
+        raise ValueError("Installed app changed during the run")
+    processes = capture(["/bin/ps", "-axo", "comm="])
+    if not processes.strip():
+        raise ValueError("Could not check running apps")
+    if any(str(path) + "/" in line for line in processes.splitlines()):
+        return dict(expected, status="deferred", reason="App is open · retry when closed")
+    if _installation_stamp(path, receipt) != initial:
+        return dict(expected, status="deferred", reason="App or receipt changed · retry after rescan")
+    return None
 
 
 def apply(app, discover, capture, execute, verify, verbose):
@@ -197,26 +252,21 @@ def apply(app, discover, capture, execute, verify, verbose):
         room = Path(capture(["brew", "--caskroom"]).strip())
         receipt = room / token / ".metadata/INSTALL_RECEIPT.json"
         initial = _installation_stamp(path, receipt)
-        fresh, = [a for a in discover()["apps"] if a["path"] == app["path"]]
-        if (fresh.get("managed_cask", {}).get("status") == "current"
-                and fresh["updater"] == token and fresh["bundle_id"] == identity):
-            return dict(fresh["managed_cask"])
-        if fresh.get("managed_cask") != expected or fresh["updater"] != token:
-            raise ValueError("App, release or ownership changed during the run")
-        before = verify(path, identity, team)
-        if before["version"] != expected["installed"] or before.get("app_store"):
-            raise ValueError("Installed app changed during the run")
-        processes = capture(["/bin/ps", "-axo", "comm="])
-        if not processes.strip():
-            raise ValueError("Could not check running apps")
-        if any(str(path) + "/" in line for line in processes.splitlines()):
-            return dict(expected, status="deferred", reason="App is open · retry when closed")
-        if _installation_stamp(path, receipt) != initial:
-            return dict(expected, status="deferred", reason="App or receipt changed · retry after rescan")
-        code = execute(["brew", "upgrade", "--cask", "--no-ask", token],
+        cask = "homebrew/cask/" + token
+        stop = _preflight(app, discover, capture, verify, receipt, initial)
+        if stop:
+            return stop
+        _fetch_release(cask, expected["sha256"], capture)
+        # A download may take minutes. Recheck ownership, pins and running apps.
+        stop = _preflight(app, discover, capture, verify, receipt, initial)
+        if stop:
+            return stop
+        code = execute(["brew", "upgrade", "--cask", "--no-ask", "--require-sha", "--no-quit", cask],
                        "Updating " + name, verbose=verbose)
         if code:
             raise RuntimeError(f"Homebrew upgrade exited {code}")
+        _installation_stamp(path, receipt)
+        _check_receipt(receipt, expected["release"], path, room, identity)
         after = verify(path, identity, team)
         if after["version"] != expected["latest"] or after.get("app_store"):
             raise RuntimeError("Could not verify installed release")
