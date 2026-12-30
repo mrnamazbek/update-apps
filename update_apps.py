@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 
 import app_channels
+import cask_repair
+import dev_updates
 import skill_index
 import skill_sources
 import skill_updates
@@ -82,11 +84,16 @@ def capture(args, timeout=120):
     return result.stdout
 
 
-def execute(args, label=None, *, verbose=False):
-    message = "Running: " + shlex.join(args) if verbose or not label else label + "…"
+def execute(args, label, *, verbose=False):
+    message = "Running: " + shlex.join(args) if verbose else label + "…"
     print(ui.safe_line(message), file=sys.stderr, flush=True)
+    if not verbose and args[0] == "brew":
+        args = [*args, "--quiet"]
     # Keep stdout machine-readable in --json mode; managers own their auth prompts.
-    return subprocess.run(args, stdout=sys.stderr, env=manager_environment()).returncode
+    env = manager_environment()
+    if args[:3] == ["brew", "reinstall", "--cask"]:
+        env["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"] = "1"
+    return subprocess.run(args, stdout=sys.stderr, env=env).returncode
 
 
 def json_lines(text):
@@ -191,6 +198,8 @@ def discover(*, include_formulae=True):
     if not isinstance(brew, dict) or not isinstance(brew.get("casks"), list):
         raise RuntimeError("Invalid Homebrew inventory format")
     store_apps = json_lines(store_query.result())
+    if not isinstance(store_apps, list) or not all(isinstance(item, dict) for item in store_apps):
+        raise RuntimeError("Invalid Mac App Store inventory format")
     store_ids = {entry.get("bundleID") for entry in store_apps}
     ignored = user_excluded_casks()
     selected = app_channels.selected(HOME_DIR) - ignored
@@ -202,6 +211,12 @@ def discover(*, include_formulae=True):
                 target = app_channels.target(artifact, APP_DIRS[0])
                 managed_paths[target.resolve()].append(cask)
     cask_tokens = [cask["token"] for cask in casks]
+    # A pkg can own a known app without exposing a destination in its receipt.
+    packages = {c["token"]: c for c in casks
+                if any("pkg" in a or "installer" in a for a in c.get("artifacts", []))
+                and not any("app" in a for a in c.get("artifacts", []))}
+    known = {**BREW_APPS, **{bundle: info[1] for bundle, info in GITHUB_APPS.items()},
+             "com.fortinet.FortiClient": "forticlient-vpn"}
     apps, seen_paths, app_store_casks = [], set(), set()
     ambiguous_casks = set()
     for root in APP_DIRS:
@@ -218,22 +233,29 @@ def discover(*, include_formulae=True):
             if not app or "uninstall" in app["name"].lower():
                 continue
             bundle_id = app["bundle_id"]
+            package = packages.get(known.get(bundle_id))
             if app["app_store"] or bundle_id in store_ids:
                 app.update(source="app-store", updater="mas")
+                if package:
+                    app_store_casks.add(package["token"])
                 app_store_casks.update(cask["token"] for cask in managed_paths.get(resolved, ()))
             elif resolved in managed_paths:
                 owners = managed_paths[resolved]
                 # If another receipt claims the same target, neither cask may
                 # bypass the managed app check via the bulk upgrade.
                 cask = next((item for item in owners if item["token"] in selected), owners[-1])
-                if len(owners) > 1 and cask["token"] in selected:
+                if len(owners) > 1:
                     ambiguous_casks.update(item["token"] for item in owners)
+                    if cask["token"] not in selected:
+                        app["ownership_conflict"] = "Multiple Homebrew receipts claim this app. Upgrades skipped"
                 app.update(source="homebrew", updater=cask["token"], auto_updates=bool(cask.get("auto_updates")))
             elif "/System/" in str(resolved):
                 app.update(source="macos", updater="macOS Software Update")
             elif not any(directory.resolve() in resolved.parents for directory in APP_DIRS):
                 # A shortcut is not permission to replace a bundle outside the app roots.
                 app.update(source="vendor", updater="External app alias")
+            elif package and resolved.parent == APP_DIRS[0].resolve():
+                app.update(source="homebrew", updater=package["token"], auto_updates=bool(package.get("auto_updates")))
             elif bundle_id in GITHUB_APPS:
                 app.update(source="github", updater=GITHUB_APPS[bundle_id][1])
             elif bundle_id == "com.fortinet.FortiClient":
@@ -255,6 +277,8 @@ def discover(*, include_formulae=True):
         copies = identities[app["bundle_id"]]
         if len(copies) > 1:
             app["duplicate_paths"] = copies
+    blocked = ignored | set(cask_tokens) | set(BREW_APPS.values())
+    app_channels.identify_manual(apps, APP_DIRS[0], HOME_DIR, blocked, capture)
     result = {
         "apps": sorted(apps, key=lambda app: app["name"].casefold()),
         "counts": dict(collections.Counter(app["source"] for app in apps)),
@@ -266,7 +290,7 @@ def discover(*, include_formulae=True):
         result["app_store_casks"] = sorted(app_store_casks)
     if ignored:
         result["excluded_casks"] = sorted(ignored)
-    if selected:
+    if selected or ambiguous_casks:
         # Never allow a bulk upgrade to bypass the per-app preflight.
         result["managed_tokens"] = sorted(selected | ambiguous_casks)
     room = None
@@ -291,6 +315,9 @@ def discover(*, include_formulae=True):
             version = str(owners[0].get("version") or "").split(",")[0]
             if version_newer(version, app["version"]):
                 app["native_latest"] = version
+    repairs = cask_repair.inspect(casks, APP_DIRS, apps, store_ids, BREW_APPS, capture, excluded=ignored)
+    if repairs:
+        result["cask_repairs"] = repairs
     return result
 
 
@@ -329,6 +356,10 @@ def check_updates(inventory, *, verbose=False):
     checks, errors = [], []
     vendor_managed = vendor_managed_apps(inventory)
     excluded = excluded_casks(inventory)
+    repairs = inventory.get("cask_repairs", [])
+    for issue in repairs:
+        if issue["status"] == "action_required":
+            errors.append({"source": issue["name"], "error": issue["reason"]})
     for source, command in (
         ("homebrew", ["brew", "outdated", "--json=v2"]),
         ("app-store", ["mas", "outdated", "--json"]),
@@ -342,6 +373,8 @@ def check_updates(inventory, *, verbose=False):
         except Exception as error:
             errors.append({"source": source, "error": str(error)})
     for app in inventory["apps"]:
+        if app.get("ownership_conflict"):
+            errors.append({"source": app["name"], "error": app["ownership_conflict"]})
         if "managed_cask" in app:
             status = app["managed_cask"]
             checks.append(status)
@@ -370,15 +403,20 @@ def check_updates(inventory, *, verbose=False):
     if skill_updates.needs_attention(skills):
         errors.append({"source": "agent-skills", "error": skill_updates.summary(skills)})
     return {"counts": inventory["counts"], "checks": checks, "errors": errors, "skills": skills,
+            "cask_repairs": repairs,
             "adoption_candidates": candidates,
             "vendor_managed": vendor_managed}
 
 
-def cask_status(app):
+def cask_status(app, *, explicit=False):
     if app.get("duplicate_paths"):
         raise RuntimeError("Multiple app copies found; choose one installation before adoption")
-    casks = json.loads(capture(["brew", "info", "--cask", "--json=v2", app["updater"]]))["casks"]
-    cask = casks[0]
+    token = app["updater"]
+    if not explicit or "catalog_sha256" in app:
+        token = "homebrew/cask/" + token
+    cask, = json.loads(capture(["brew", "info", "--cask", "--json=v2", token]))["casks"]
+    if "catalog_sha256" in app:
+        app_channels.verify_candidate(refresh_app(app), cask, APP_DIRS[0], capture)
     artifacts = cask.get("artifacts", [])
     names = [Path(item["app"][0]).name for item in artifacts if "app" in item]
     # bundle_short_version describes the installed app, not the cask download.
@@ -390,7 +428,9 @@ def cask_status(app):
                           and not re.fullmatch(r"[0-9]{14}", str(installed)))
     update_available = not update_unconfirmed and version_newer(latest, installed)
     base = {"name": app["name"], "installed": installed, "latest": latest,
-            "already_managed": bool(cask.get("installed")), "auto_updates": bool(cask.get("auto_updates")),
+            "already_managed": bool(cask.get("installed")),
+            "auto_updates": bool(cask.get("auto_updates") or app.get("update_feed")
+                                 or (not vendor_installer and app.get("bundle_id") in app_channels.NATIVE)),
             "update_available": update_available}
     if vendor_installer:
         return {**base, "adoptable": False, "vendor_installer": True, "update_unconfirmed": update_unconfirmed,
@@ -399,16 +439,21 @@ def cask_status(app):
         return {**base, "adoptable": False, "reason": "Installed bundle name does not match Homebrew cask artifact"}
     if app.get("ownership_unverified"):
         return {**base, "adoptable": False, "reason": "App Store inventory unavailable; verify ownership before adoption"}
-    return {**base, "adoptable": latest == str(installed)}
+    matches = latest == str(installed) == str(app["version"])
+    register = matches and not base["already_managed"] and not base["auto_updates"]
+    if register and not explicit and "catalog_sha256" not in app:
+        known = BREW_APPS.get(app["bundle_id"]) == app["updater"]
+        app_channels.verify_candidate(refresh_app(app), cask, APP_DIRS[0], capture, known=known)
+    return {**base, "adoptable": matches, "will_register": register}
 
 
-def safe_adopt(app, dry_run=False, explicit=True):
+def safe_adopt(app, dry_run=False, explicit=True, *, verbose=False):
     if app.get("source") == "homebrew":
         return {"name": app["name"], "status": "already_managed", "version": app["version"]}
     if app.get("ownership_unverified"):
         return {"name": app["name"], "status": "action_required",
                 "reason": "Owner inventory unavailable; verify Homebrew and MAS before adopting"}
-    status = cask_status(app)
+    status = cask_status(app, explicit=explicit)
     if status.get("already_managed"):
         return {"name": app["name"], "status": "already_managed", "version": status["installed"]}
     if status.get("vendor_installer") and not explicit:
@@ -423,7 +468,22 @@ def safe_adopt(app, dry_run=False, explicit=True):
                 "installed": status["installed"], latest_key: status["latest"]}
     if dry_run:
         return {"name": app["name"], "status": "would_adopt", "version": status["latest"]}
-    code = execute(["brew", "install", "--cask", "--adopt", app["updater"]])
+    args = [app["updater"]]
+    verify_registration = not explicit or "catalog_sha256" in app
+    if verify_registration:
+        if app not in discover(include_formulae=False)["apps"]:
+            raise RuntimeError("Installation or update channel changed before registration")
+        args = ["--require-sha", "homebrew/cask/" + app["updater"]]
+    code = execute(["brew", "install", "--cask", "--adopt", *args],
+                   "Registering " + app["name"] + " with Homebrew", verbose=verbose)
+    if not code and verify_registration:
+        updated = discover(include_formulae=False)
+        if not any(
+                row["source"] == "homebrew" and row["updater"] == app["updater"]
+                and row["path"] == app["path"] and row["bundle_id"] == app["bundle_id"]
+                and row["version"] == app["version"] and not row.get("duplicate_paths")
+                and not row.get("ownership_conflict") for row in updated["apps"]):
+            raise RuntimeError("Homebrew registration could not be confirmed")
     return {"name": app["name"], "status": "adopted" if code == 0 else "action_required",
             "reason": "Homebrew verifies an exact match; existing app is never forcibly replaced"}
 
@@ -437,6 +497,17 @@ def verify_app(bundle, bundle_id, team_id):
     capture(["codesign", "--verify", "--strict", "-R", "=" + requirement, str(bundle)])
     capture(["spctl", "--assess", "--type", "execute", str(bundle)])
     return info
+
+
+def refresh_app(app):
+    if app.get("duplicate_paths"):
+        raise RuntimeError("Multiple app copies found; choose one installation before updating")
+    current = app_info(Path(app["path"]))
+    if not current or current["bundle_id"] != app["bundle_id"]:
+        raise RuntimeError("Installed app identity changed; scan again before updating")
+    if current["app_store"]:
+        raise RuntimeError("App Store now owns this bundle; scan again before updating")
+    return {**app, **current}
 
 
 def stop_own_duobar():
@@ -556,7 +627,8 @@ def vendor_managed_apps(inventory):
 def excluded_casks(inventory):
     return (set(inventory.get("app_store_casks", [])) | set(inventory.get("excluded_casks", []))
             | set(inventory.get("managed_tokens", []))
-            | {a["updater"] for a in inventory["apps"] if a["source"] == "homebrew" and a.get("auto_updates")})
+            | {a["updater"] for a in inventory["apps"] if a["source"] == "homebrew" and a.get("auto_updates")}
+            | {i["token"] for i in inventory.get("cask_repairs", [])})
 
 
 def eligible_brew_casks(outdated, excluded):
@@ -574,25 +646,34 @@ def eligible_brew_casks(outdated, excluded):
 
 def update(inventory, *, verbose=False):
     results = []
-    if execute(["brew", "update"]) != 0:
+    if execute(["brew", "update"], "Refreshing Homebrew metadata", verbose=verbose) != 0:
         return {"results": [], "errors": ["Homebrew metadata update failed; no app updates attempted"]}
     # Re-read ownership and available versions after the metadata refresh.
     inventory = discover(include_formulae=False)
     vendor_managed = vendor_managed_apps(inventory)
+    # Even a failed or interrupted registration can leave a receipt behind.
+    candidates = {a["updater"] for a in inventory["apps"] if a["source"] == "homebrew-candidate"}
     for app in inventory["apps"]:
+        if app.get("ownership_conflict"):
+            results.append({"name": app["name"], "status": "action_required", "reason": app["ownership_conflict"]})
         if app["source"] == "homebrew-candidate":
             try:
-                result = safe_adopt(app, explicit=False)
+                result = safe_adopt(app, explicit=False, verbose=verbose)
                 results.append(result)
                 if result["status"] == "vendor_managed":
                     vendor_managed.append(app)
             except Exception as error:
                 results.append({"name": app["name"], "status": "action_required", "reason": str(error)})
-    code = execute(["brew", "upgrade", "--formula"])
+    code = execute(["brew", "upgrade", "--formula"], "Updating Homebrew packages", verbose=verbose)
     results.append({"name": "homebrew-formulae", "status": "completed" if code == 0 else "failed", "exit_code": code})
+    for issue in inventory.get("cask_repairs", []):
+        if issue["status"] == "repair_available":
+            results.append(cask_repair.repair(issue, discover, capture, execute, app_info, verbose=verbose))
+        else:
+            results.append(issue)
     command = ["brew", "upgrade", "--cask"]
     try:
-        excluded = excluded_casks(inventory)
+        excluded = excluded_casks(inventory) | candidates
         if excluded:
             outdated = json.loads(capture(["brew", "outdated", "--cask", "--json=v2"]))
             casks = eligible_brew_casks(outdated, excluded)
@@ -605,7 +686,7 @@ def update(inventory, *, verbose=False):
     for app in inventory["apps"]:
         if "managed_cask" in app:
             results.append(app_channels.apply(app, discover, capture, execute, verify_app, verbose))
-    code = execute(["mas", "update"])
+    code = execute(["mas", "update"], "Updating App Store apps", verbose=verbose)
     results.append({"name": "app-store", "status": "completed" if code == 0 else "failed", "exit_code": code})
     for app in inventory["apps"]:
         if app["source"] not in ("github", "fortinet"):
@@ -622,6 +703,20 @@ def update(inventory, *, verbose=False):
     except Exception as error:
         results.append({"name": "agent-skills", "status": "failed", "reason": str(error)})
     return {"results": results, "vendor_managed": vendor_managed}
+
+
+def include_configured_dev(data, action):
+    """Keep unrelated app checks and updates useful if a dev target fails."""
+    try:
+        configured = dev_updates.configured(action)
+        if configured is None:
+            return
+        details, code = configured
+    except Exception as error:
+        details, code = {"kind": "dev", "action": action, "results": [], "errors": [str(error)]}, 2
+    data["dev"] = details
+    if code:
+        data.setdefault("errors", []).append({"source": "dev", "error": "Developer targets need attention"})
 
 
 def doctor():
@@ -754,6 +849,34 @@ def skill_panel(report, skills):
         report.done.append("Managed skills up to date")
 
 
+def developer_panel(report, dev):
+    rows = dev["results"]
+    if rows and all(row["status"] == "current" for row in rows):
+        report.done.append("Developer tools up to date")
+    for row in rows:
+        status = row["status"]
+        if status == "current":
+            continue
+        if status in ("failed", "action_required"):
+            target = report.failures if status == "failed" else report.review
+            name = row["name"].replace(str(HOME_DIR) + "/", "~/")
+            target.append(name + " — " + row["reason"])
+            continue
+        target = report.available if status == "available" else report.done
+        latest = row.get("latest")
+        if isinstance(latest, dict):
+            name = Path(row["venv"]).name
+            for package, version in latest.items():
+                old = row["current"].get(package, "new")
+                target.append(f"{name} · {package} {old} → {version}")
+        else:
+            target.append(dev_updates.human_output({"results": [row]}))
+        if row.get("backup"):
+            report.notes.append("Backup · " + str(row["backup"]))
+    if not rows:
+        report.failures.extend(dev.get("errors", []))
+
+
 def check_panel(data):
     # Keep provider details and their aggregate errors from appearing twice.
     report = ui.Report()
@@ -767,9 +890,20 @@ def check_panel(data):
                 skill_panel(report, row["details"])
             else:
                 view["results"].append(row)
-    if "skills" in data:
-        view["errors"] = [err for err in data.get("errors", [])
-                          if not isinstance(err, dict) or err.get("source") != "agent-skills"]
+    if "dev" in data:
+        developer_panel(report, data["dev"])
+    view["errors"] = [err for err in data.get("errors", [])
+                      if not isinstance(err, dict) or not (
+                          (err["source"] == "agent-skills" and "skills" in data)
+                          or (err["source"] == "dev" and "dev" in data))]
+    for item in data.get("checks", []):
+        if item.get("will_register"):
+            report.available.append(f'Register with Homebrew · {item["name"]} {item["installed"]}')
+    for issue in data.get("cask_repairs", []):
+        if issue["status"] == "repair_available":
+            report.available.append(f'Restore {issue["name"]} · missing {issue["path"]}')
+        elif "apps" in data:
+            report.review.append(issue["name"] + " — " + issue["reason"])
     return report.show(view)
 
 
@@ -792,6 +926,18 @@ def human_output(data, compact=False, detailed=False):
     notice = app_channels.native_notice(data)
     if notice:
         ui.plain_line(notice)
+    if data.get("kind") == "dev":
+        for line in dev_updates.human_output(data).split("\n"):
+            ui.plain_line(line)
+        return
+    if "dev" in data:
+        for line in dev_updates.human_output(data["dev"]).split("\n"):
+            ui.plain_line(line)
+    for issue in data.get("cask_repairs", []):
+        if issue["status"] == "repair_available":
+            ui.plain_line(f'{issue["name"]} — missing {issue["path"]}, will restore on update')
+        elif "apps" in data:
+            ui.plain_line(f'{issue["name"]} — {issue["reason"]}')
     if data.get("kind") == "skill-catalog":
         if "matches" in data:
             for skill in data["matches"]:
@@ -841,22 +987,54 @@ def human_output(data, compact=False, detailed=False):
                 ui.plain_line("Use update-apps skills check --verbose for paths.")
     elif "apps" in data:
         for app in data["apps"]:
-            ui.plain_line("{:<25} {:<17} {:<21} {}".format(app["name"], app["version"], app["source"], app_channels.channel(app)))
+            updater = app_channels.channel(app)
+            ui.plain_line("{:<25} {:<17} {:<21} {}".format(app["name"], app["version"], app["source"], updater))
         print()
         ui.plain_line("Coverage: " + ", ".join("{} {}".format(count, source) for source, count in data["counts"].items()))
+        for error in data.get("errors", []):
+            ui.plain_line("Discovery error ({}): {}".format(error["source"], error["error"]))
     elif "checks" in data:
+        if not detailed:
+            sections = dict(chart_sections(data))
+            pending = sum(sections.get("Updates found", {}).values())
+            needs_review = (any(error["source"] not in ("agent-skills", "dev") for error in data["errors"])
+                            or any(item.get("review_required") for item in data["checks"]))
+            registrations = [item["name"] for item in data["checks"] if item.get("will_register")]
+            if registrations:
+                ui.plain_line("Will register with Homebrew · " + ", ".join(registrations))
+            if pending:
+                ui.plain_line(f"Managed app updates available: {pending}")
+            elif data["checks"] and not registrations and not needs_review and not data.get("cask_repairs"):
+                ui.plain_line("Managed apps up to date")
+        candidates = []
         for item in data["checks"]:
             if "name" in item:
+                if not detailed and not (item.get("update_available") or item.get("review_required") or item.get("update_unconfirmed")):
+                    continue
                 note = " — update available" if item.get("update_available") else ""
                 if item.get("review_required"):
                     note += " — release ordering needs review"
                 if item["source"] == "homebrew-candidate":
-                    note += " — can adopt" if item["adoptable"] else " — vendor action needed"
-                ui.plain_line("{}: {} (latest {}){}".format(item["name"], item["installed"], item["latest"], note))
+                    if not detailed:
+                        candidates.append(item["name"])
+                        continue
+                    if item.get("update_unconfirmed"):
+                        note += " — update status unconfirmed"
+                    elif item.get("auto_updates"):
+                        note += " — uses its own updater"
+                    else:
+                        note += " — can adopt" if item["adoptable"] else " — vendor action needed"
+                    if item.get("reason"):
+                        note += f' — {item["reason"]}'
+                    ui.plain_line(f'{item["name"]}: {item["installed"]} (Homebrew cask {item["latest"]}){note}')
+                else:
+                    ui.plain_line(f'{item["name"]}: {item["installed"]} (latest {item["latest"]}){note}')
             else:
-                ui.plain_line(item["source"] + " pending updates:")
                 groups = item["outdated"]
                 entries = (groups.get("formulae", []) + groups.get("casks", [])) if isinstance(groups, dict) else groups
+                if not detailed and not entries:
+                    continue
+                ui.plain_line(item["source"] + " pending updates:")
                 if not entries:
                     ui.plain_line("  None")
                 for entry in entries:
@@ -867,27 +1045,44 @@ def human_output(data, compact=False, detailed=False):
                         installed = ", ".join(installed)
                     ui.plain_line("  {}: {} -> {}".format(name, installed, latest))
         for error in data["errors"]:
-            if error["source"] != "agent-skills" or "skills" not in data:
-                ui.plain_line(f'{error["source"]} check failed — {error["error"]}')
-        print()
-        ui.plain_line("{} Homebrew adoption candidates · {} apps use other channels".format(len(data["adoption_candidates"]), len(data["vendor_managed"])))
-        ui.plain_line("Use update-apps list for exact coverage. Checks never install updates.")
+            if error["source"] in ("agent-skills", "dev"):
+                continue
+            ui.plain_line(f'{error["source"]} check failed — {error["error"]}')
+        if detailed:
+            print()
+            ui.plain_line("{} Homebrew adoption candidates · {} apps use other channels".format(len(data["adoption_candidates"]), len(data["vendor_managed"])))
+            ui.plain_line("Use update-apps list for exact coverage. Checks never install updates.")
+        elif candidates:
+            ui.plain_line("Check separately: " + ", ".join(candidates))
         if "skills" in data:
-            sections = dict(chart_sections(data))
             skills = skill_updates.summary(data["skills"]) if detailed else skill_check_counts(sections) or "current"
             ui.plain_line("Agent skills: " + skills)
             for warning in skill_warnings(data["skills"]):
                 ui.plain_line("  " + warning)
     elif "results" in data:
+        labels = {"homebrew-formulae": "Homebrew packages", "homebrew-casks": "Homebrew apps",
+                  "homebrew": "Homebrew", "app-store": "App Store", "agent-skills": "Agent skills"}
         for item in data["results"]:
-            ui.plain_line("{}: {}{}".format(item["name"], item["status"], " — " + item["reason"] if item.get("reason") else ""))
+            if not detailed and "vendor_managed" in data and item["status"] in ("current", "already_managed", "vendor_managed"):
+                continue
+            extra = f" (installed {item['installed']}, latest {item['latest']})" if item.get("status") == "action_required" and item.get("installed") and item.get("latest") else ""
+            reason = " — " + item["reason"] + extra if item.get("reason") else extra
+            ui.plain_line("{}: {}{}".format(labels.get(item["name"], item["name"]), item["status"].replace("_", " "), reason))
             if item["name"] == "agent-skills":
                 for warning in skill_warnings(item.get("details", {})):
                     ui.plain_line("  " + warning)
+            else:
+                for detail in item.get("details", {}).get("results", []):
+                    if detail.get("status") in ("failed", "action_required") and not detail.get("path"):
+                        ui.plain_line("  {}: {}".format(detail["name"], detail.get("reason", "Source needs review")))
         if data.get("vendor_managed"):
-            ui.plain_line("Other channels · " + ", ".join(app["name"] for app in data["vendor_managed"]))
+            if detailed:
+                ui.plain_line("Vendor-managed apps: " + ", ".join(app["name"] for app in data["vendor_managed"]))
+            else:
+                ui.plain_line(f'{len(data["vendor_managed"])} apps use other update channels. See update-apps list.')
         for error in data.get("errors", []):
-            ui.plain_line(error)
+            if not isinstance(error, dict) or error.get("source") != "dev":
+                ui.plain_line(error)
     else:
         print(json.dumps(data, indent=2))
 
@@ -902,8 +1097,9 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--json", action="store_true", help="Emit a stable JSON envelope (also accepted after subcommands)")
     parser.add_argument("--plain", action="store_true", help="Show full details without charts")
-    parser.add_argument("--verbose", action="store_true", help="Show detailed results and skill provider logs")
+    parser.add_argument("--verbose", action="store_true", help="Show detailed results and provider logs")
     subs = parser.add_subparsers(dest="command")
+    dev_updates.add_parser(subs)
     subs.add_parser("doctor", help="Check required tools and explain authentication")
     subs.add_parser("support", help="Show Update Receipt, coffee and project links offline")
     subs.add_parser("list", help="List installed apps, identities and updater coverage")
@@ -937,13 +1133,18 @@ def main(argv=None):
         raise
     try:
         command = args.command or "update"
-        read_only = command in ("doctor", "support", "request", "list", "resolve", "check") or getattr(args, "dry_run", False)
-        read_only = read_only or (command == "skills" and args.action != "update")
+        read_only = (command in ("doctor", "support", "request", "list", "resolve", "check")
+                     or getattr(args, "dry_run", False)
+                     or command in ("skills", "dev") and args.action != "update")
         if command not in ("doctor", "support", "request") and sys.platform != "darwin":
             raise RuntimeError("App management requires macOS; --help and doctor work on other platforms")
         if not read_only and os.geteuid() == 0:
             raise RuntimeError("Run update-apps as your normal user; package managers request administrator access when needed")
-        if command == "doctor":
+        exit_code = 0
+        if command == "dev":
+            with contextlib.nullcontext() if read_only else update_lock():
+                data, exit_code = dev_updates.run(args)
+        elif command == "doctor":
             data = doctor()
         elif command == "support":
             data = {"kind": "support", "receipt": SITE_URL + "#receipt", "coffee": SITE_URL + "#coffee",
@@ -966,32 +1167,36 @@ def main(argv=None):
                 raise ValueError("Raw reads are restricted to public GitHub and Homebrew HTTPS JSON endpoints")
             data = get_json(args.url)
         else:
-            inventory = discover(include_formulae=as_json and command == "list")
-            if command == "list":
-                data = inventory
-            elif command == "resolve":
-                matches = [app for app in inventory["apps"] if args.name.casefold() in (app["name"].casefold(), app["bundle_id"].casefold(), app["updater"].casefold())]
-                if not matches:
-                    raise ValueError("No installed app matches " + args.name)
-                data = {"matches": matches}
-            elif command == "adopt":
-                candidates = [app for app in inventory["apps"] if app["source"] == "homebrew-candidate"]
-                if args.names:
-                    selected = set(name.casefold() for name in args.names)
-                    candidates = [app for app in candidates if selected.intersection((app["name"].casefold(), app["bundle_id"].casefold(), app["updater"].casefold()))]
-                    matched = {value.casefold() for app in candidates for value in (app["name"], app["bundle_id"], app["updater"])}
-                    if not selected.issubset(matched):
-                        raise ValueError("Unknown or already managed adoption target: " + ", ".join(sorted(selected - matched)))
-                lock = contextlib.nullcontext() if args.dry_run else update_lock()
-                with lock:
-                    data = {"results": [safe_adopt(app, args.dry_run) for app in candidates]}
-            elif command == "check" or getattr(args, "dry_run", False):
-                with ui.checking(not (as_json or plain)):
-                    data = check_updates(inventory, verbose=verbose)
-            else:
-                with update_lock():
+            lock = contextlib.nullcontext() if read_only else update_lock()
+            with lock:
+                inventory = discover(include_formulae=as_json and command == "list")
+                if command == "list":
+                    data = inventory
+                elif command == "resolve":
+                    matches = [app for app in inventory["apps"] if args.name.casefold() in (app["name"].casefold(), app["bundle_id"].casefold(), app["updater"].casefold())]
+                    if not matches:
+                        raise ValueError("No installed app matches " + args.name)
+                    data = {"matches": matches}
+                elif command == "adopt":
+                    candidates = [app for app in inventory["apps"] if app["source"] in ("homebrew-candidate", "homebrew")]
+                    if args.names:
+                        selected = set(name.casefold() for name in args.names)
+                        blocked = selected.intersection(inventory.get("excluded_casks", []))
+                        if blocked:
+                            raise ValueError("Excluded Homebrew cask: " + ", ".join(sorted(blocked)))
+                        candidates = [app for app in candidates if selected.intersection((app["name"].casefold(), app["bundle_id"].casefold(), app["updater"].casefold()))]
+                        matched = {value.casefold() for app in candidates for value in (app["name"], app["bundle_id"], app["updater"])}
+                        if not selected.issubset(matched):
+                            raise ValueError("Unknown adoption target: " + ", ".join(sorted(selected - matched)))
+                    data = {"results": [safe_adopt(app, args.dry_run, verbose=verbose) for app in candidates]}
+                elif command == "check" or getattr(args, "dry_run", False):
+                    with ui.checking(not (as_json or plain or verbose)):
+                        data = check_updates(inventory, verbose=verbose)
+                        include_configured_dev(data, "check")
+                else:
                     data = update(inventory, verbose=verbose)
-        incomplete = bool(data.get("errors")) or any(item.get("status") in ("failed", "action_required") for item in data.get("results", []))
+                    include_configured_dev(data, "update")
+        incomplete = bool(exit_code or data.get("errors")) or any(item.get("status") in ("failed", "action_required") for item in data.get("results", []))
         if "ready" in data and not data["ready"]:
             incomplete = True
         if as_json:
@@ -1006,7 +1211,7 @@ def main(argv=None):
                 elif verbose and command in ("update", "skills"):
                     chart_output(data)
             human_output(data, compact=compact, detailed=plain or verbose)
-        return 2 if incomplete else 0
+        return exit_code or (2 if incomplete else 0)
     except Exception as error:
         if as_json:
             print(json.dumps({"ok": False, "error": {"type": type(error).__name__, "message": str(error)}}))

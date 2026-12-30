@@ -21,6 +21,9 @@ class AppUpdaterTests(unittest.TestCase):
         skills = patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []})
         skills.start()
         self.addCleanup(skills.stop)
+        configured = patch.object(app.dev_updates, "configured", return_value=None)
+        self.configured = configured.start()
+        self.addCleanup(configured.stop)
 
     def bundle(self, name, identifier, version):
         bundle = self.root / (name + ".app")
@@ -164,20 +167,207 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertEqual(result["status"], "action_required")
         execute.assert_not_called()
 
+    def test_installed_bundle_version_is_not_the_latest_cask_version(self):
+        for name, token, installed_version, latest_version in (
+            ("DBeaverEE", "dbeaver-enterprise", "26.1.0", "26.2.0"),
+            ("Docker", "docker-desktop", "4.91.0", "4.97.0,244584"),
+        ):
+            with self.subTest(name=name):
+                data = {"casks": [{"version": latest_version,
+                                   "bundle_short_version": installed_version,
+                                   "artifacts": [{"app": [name + ".app"]}]}]}
+                installed = {"name": name, "path": "/Applications/" + name + ".app",
+                             "version": installed_version, "updater": token}
+                with patch.object(app, "capture", return_value=json.dumps(data)), patch.object(app, "execute") as execute:
+                    status = app.cask_status(installed)
+                    result = app.safe_adopt(installed)
+                self.assertEqual(status["latest"], latest_version.split(",")[0])
+                self.assertTrue(status["update_available"])
+                self.assertFalse(status["adoptable"])
+                self.assertEqual(result["status"], "action_required")
+                execute.assert_not_called()
+
     def test_native_packages_are_not_run_during_adoption(self):
-        data = {"casks": [{"version": "1", "artifacts": [{"app": ["Tool.app"]}, {"pkg": ["Install.pkg"]}]}]}
+        data = {"casks": [{"version": "2", "artifacts": [{"app": ["Tool.app"]}, {"pkg": ["Install.pkg"]}]}]}
         installed = {"name": "Tool", "path": "/Applications/Tool.app", "version": "1", "updater": "tool"}
         with patch.object(app, "capture", return_value=json.dumps(data)), patch.object(app, "execute") as execute:
+            status = app.cask_status(installed)
             result = app.safe_adopt(installed)
+        self.assertTrue(status["update_available"])
+        self.assertFalse(status["update_unconfirmed"])
         self.assertEqual(result["status"], "action_required")
         execute.assert_not_called()
+
+    def test_timestamped_vendor_installer_is_reported_without_an_adoption_attempt(self):
+        installed = {"name": "Cisco Jabber", "path": str(self.root / "Cisco Jabber.app"), "version": "15.3.0",
+                     "bundle_id": "com.cisco.Jabber", "source": "homebrew-candidate", "updater": "cisco-jabber"}
+        inventory = {"apps": [installed], "counts": {"homebrew-candidate": 1}}
+        cask_version = "20260917083054"
+        cask = {"casks": [{"version": cask_version, "artifacts": [{"pkg": ["Install_Cisco-Jabber-Mac.pkg"]}]}]}
+
+        def capture(command):
+            if command[1] == "outdated":
+                return '{"formulae": [], "casks": []}' if command[0] == "brew" else ""
+            return json.dumps(cask)
+
+        output = io.StringIO()
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover", return_value=inventory), patch.object(app, "capture", side_effect=capture), patch.object(app, "execute", return_value=0) as execute, contextlib.redirect_stdout(output):
+            self.assertEqual(app.main(["--json", "check"]), 0)
+            self.assertEqual(app.main(["--json", "update"]), 0)
+            self.assertEqual(app.main(["--json", "adopt", "cisco-jabber"]), 2)
+
+        preview, updated, adoption = (json.loads(line)["data"] for line in output.getvalue().splitlines())
+        status = next(row for row in preview["checks"] if row.get("name") == installed["name"])
+        self.assertFalse(status["update_available"])
+        self.assertTrue(status["update_unconfirmed"])
+        self.assertEqual(preview["vendor_managed"], [installed])
+        self.assertEqual(updated["vendor_managed"], [installed])
+        self.assertEqual(updated["results"][0]["status"], "vendor_managed")
+        refusal = adoption["results"][0]
+        self.assertEqual(refusal["status"], "action_required")
+        self.assertEqual(refusal["cask_version"], cask_version)
+        self.assertNotIn("latest", refusal)
+        self.assertFalse(any("install" in call.args[0] for call in execute.call_args_list))
 
     def test_matching_adoption_uses_adopt_without_force(self):
         data = {"casks": [{"version": "3.0.23", "artifacts": [{"app": ["Stats.app"]}]}]}
         installed = {"name": "Stats", "path": "/Applications/Stats.app", "version": "3.0.23", "updater": "stats"}
         with patch.object(app, "capture", return_value=json.dumps(data)), patch.object(app, "execute", return_value=0) as execute:
             self.assertEqual(app.safe_adopt(installed)["status"], "adopted")
-        execute.assert_called_once_with(["brew", "install", "--cask", "--adopt", "stats"])
+        self.assertEqual(execute.call_args.args[0], ["brew", "install", "--cask", "--adopt", "stats"])
+
+    def test_repeated_explicit_adoption_is_a_successful_noop(self):
+        installed = {"name": "Google Chrome", "path": "/Applications/Google Chrome.app",
+                     "version": "156.0.8078.80", "bundle_id": "com.google.Chrome",
+                     "source": "homebrew", "updater": "google-chrome"}
+        output = io.StringIO()
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover", return_value={"apps": [installed]}), patch.object(app, "execute") as execute, contextlib.redirect_stdout(output):
+            codes = [app.main(["--json", "adopt", "google-chrome"]) for _ in range(2)]
+        self.assertEqual(codes, [0, 0])
+        for line in output.getvalue().splitlines():
+            self.assertEqual(json.loads(line)["data"]["results"][0]["status"], "already_managed")
+        execute.assert_not_called()
+
+    def test_adoption_converges_after_the_first_successful_registration(self):
+        registered = False
+        installed = {"name": "Stats", "path": "/Applications/Stats.app", "version": "3.0.23",
+                     "bundle_id": "eu.exelban.Stats", "updater": "stats"}
+        def discover(*, include_formulae):
+            self.assertFalse(include_formulae)
+            return {"apps": [dict(installed, source="homebrew" if registered else "homebrew-candidate")]}
+        def register(command, label, *, verbose=False):
+            nonlocal registered
+            registered = True
+            return 0
+        data = {"casks": [{"version": "3.0.23", "artifacts": [{"app": ["Stats.app"]}]}]}
+        output = io.StringIO()
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover", side_effect=discover), patch.object(app, "capture", return_value=json.dumps(data)), patch.object(app, "execute", side_effect=register) as execute, contextlib.redirect_stdout(output):
+            codes = [app.main(["--json", "adopt", "stats"]) for _ in range(2)]
+        self.assertEqual(codes, [0, 0])
+        self.assertEqual([json.loads(line)["data"]["results"][0]["status"] for line in output.getvalue().splitlines()], ["adopted", "already_managed"])
+        execute.assert_called_once()
+
+    def test_default_update_leaves_manual_self_updating_apps_with_vendor(self):
+        installed = {"name": "Google Chrome", "path": "/Applications/Google Chrome.app",
+                     "version": "156.0.8078.80", "source": "homebrew-candidate", "updater": "google-chrome"}
+        data = {"casks": [{"version": "156.0.8078.80", "auto_updates": True,
+                           "artifacts": [{"app": ["Google Chrome.app"]}]}]}
+        inventory = {"apps": [installed]}
+        with patch.object(app, "discover", return_value=inventory), patch.object(app, "capture", return_value=json.dumps(data)), patch.object(app, "execute", return_value=0) as execute:
+            app.update(inventory)
+            app.update(inventory)
+        self.assertFalse(any("install" in call.args[0] for call in execute.call_args_list))
+        self.assertFalse(any("--greedy" in call.args[0] for call in execute.call_args_list))
+
+    def test_self_updating_casks_are_excluded_even_with_greedy_environment(self):
+        environment = {"HOMEBREW_UPGRADE_GREEDY": "1", "HOMEBREW_UPGRADE_GREEDY_CASKS": "google-chrome"}
+        with patch.dict(app.os.environ, environment), patch.object(app.subprocess, "run", return_value=Mock(returncode=0, stdout="", stderr="")) as run:
+            app.capture(["brew", "outdated", "--json=v2"])
+            app.execute(["brew", "upgrade", "--cask"], "Updating Homebrew apps")
+        for call in run.call_args_list:
+            env = call.kwargs["env"]
+            self.assertEqual(env.get("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS"), "1")
+            self.assertNotIn("HOMEBREW_UPGRADE_GREEDY", env)
+            self.assertNotIn("HOMEBREW_UPGRADE_GREEDY_CASKS", env)
+
+    def test_native_manager_logs_keep_prompts_and_allow_verbose_commands(self):
+        output = io.StringIO()
+        command = ["brew", "upgrade", "--cask"]
+        with patch.dict(app.os.environ, {}, clear=True), patch.object(app.subprocess, "run", return_value=Mock(returncode=1)) as run, contextlib.redirect_stderr(output):
+            self.assertEqual(app.execute(command, "Updating Homebrew apps"), 1)
+            self.assertEqual(output.getvalue().strip(), "Updating Homebrew apps…")
+            self.assertEqual(run.call_args.args[0], command + ["--quiet"])
+            self.assertIs(run.call_args.kwargs["stdout"], output)
+            self.assertNotIn("stdin", run.call_args.kwargs)
+            self.assertNotIn("stderr", run.call_args.kwargs)
+            app.execute(command, "Updating Homebrew apps", verbose=True)
+            self.assertEqual(run.call_args.args[0], command)
+            self.assertIn("Running: brew upgrade --cask", output.getvalue())
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"]["HOMEBREW_NO_ENV_HINTS"], "1")
+            self.assertNotIn("HOMEBREW_NO_INSTALL_CLEANUP", call.kwargs["env"])
+
+    def test_discovery_deduplicates_aliases_and_matches_exact_cask_path(self):
+        bundle = self.bundle("Google Chrome", "com.google.Chrome", "156.0.8078.80")
+        (self.root / "Chrome Alias.app").symlink_to(bundle, target_is_directory=True)
+        nested = self.root / "Other"
+        (nested / "Google Chrome.app/Contents").mkdir(parents=True)
+        (nested / "Google Chrome.app/Contents/Info.plist").write_bytes((bundle / "Contents/Info.plist").read_bytes())
+        casks = {"casks": [{"token": "google-chrome", "auto_updates": True,
+                            "artifacts": [{"app": ["Google Chrome.app"], "target": str(bundle)}]}]}
+        with patch.object(app, "APP_DIRS", (self.root, self.root)), \
+                patch.object(app, "capture", side_effect=self.inventory_responses(json.dumps(casks))):
+            inventory = app.discover()
+        self.assertEqual(len(inventory["apps"]), 2)
+        managed = [item for item in inventory["apps"] if item["source"] == "homebrew"]
+        self.assertEqual(len(managed), 1)
+        self.assertEqual(Path(managed[0]["path"]).resolve(), bundle.resolve())
+        self.assertTrue(managed[0]["auto_updates"])
+
+    def test_app_store_owned_bundle_excludes_stale_cask_from_check_and_update(self):
+        shared = self.bundle("Stats", "eu.exelban.Stats", "3.0.23")
+        receipt = shared / "Contents/_MASReceipt/receipt"
+        receipt.parent.mkdir()
+        receipt.touch()
+        self.bundle("Other", "com.example.other", "1.0")
+        casks = [{"token": "stats", "artifacts": [{"app": ["Stats.app"]}]},
+                 {"token": "other", "artifacts": [{"app": ["Other.app"]}]}]
+        outdated_casks = [{"name": "stats"}, {"name": "other"}]
+
+        def metadata(command):
+            if command[:2] == ["brew", "info"]:
+                return json.dumps({"casks": casks})
+            if command[:2] == ["brew", "outdated"]:
+                return json.dumps({"casks": outdated_casks, "formulae": []})
+            return "[]"
+
+        with patch.object(app, "HOME_DIR", self.root), patch.object(app, "APP_DIRS", (self.root, self.root / "absent")), \
+                patch.object(app, "capture", side_effect=metadata), patch.object(app, "execute", return_value=0) as execute:
+            inventory = app.discover()
+            self.assertEqual(next(item for item in inventory["apps"] if item["name"] == "Stats")["source"], "app-store")
+            check = app.check_updates(inventory)
+            updates = next(row for row in check["checks"] if row["source"] == "homebrew")
+            self.assertEqual(updates["outdated"]["casks"], [{"name": "other"}])
+            app.update(inventory)
+            outdated_casks.pop()
+            app.update(inventory)
+
+        upgrades = [call.args[0] for call in execute.call_args_list if call.args[0][:3] == ["brew", "upgrade", "--cask"]]
+        self.assertEqual(upgrades, [["brew", "upgrade", "--cask", "other"]])
+        self.assertEqual([call.args[0] for call in execute.call_args_list].count(["mas", "update"]), 2)
+
+    def test_mutation_locks_before_reading_inventory(self):
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), patch.object(app, "HOME_DIR", self.root), app.update_lock():
+            with patch.object(app, "discover") as discover, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(app.main(["--json", "update"]), 1)
+            discover.assert_not_called()
+
+    def test_update_refreshes_inventory_after_metadata_changes(self):
+        stale = {"apps": [{"name": "Chrome", "source": "homebrew-candidate"}]}
+        with patch.object(app, "discover", return_value={"apps": []}) as discover, patch.object(app, "execute", return_value=0), patch.object(app, "safe_adopt") as adopt:
+            app.update(stale)
+        discover.assert_called_once_with(include_formulae=False)
+        adopt.assert_not_called()
 
     def test_dry_run_never_runs_update_or_adoption(self):
         output = io.StringIO()
@@ -186,6 +376,50 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(output.getvalue())["ok"])
         update.assert_not_called()
+        self.configured.assert_called_once_with("check")
+
+    def test_dev_cli_inherits_lock_and_does_not_touch_app_managers(self):
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), \
+                patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover") as discover, \
+                patch.object(app.dev_updates, "run", return_value=({"kind": "dev", "results": []}, 0)) as run, \
+                app.update_lock(), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.main(["dev", "update", "--json"]), 1)
+            run.assert_not_called()
+            self.assertEqual(app.main(["dev", "update", "--dry-run", "--json"]), 0)
+            self.assertTrue(run.call_args.args[0].dry_run)
+            self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["ok"])
+            discover.assert_not_called()
+
+    def test_configured_developer_failure_keeps_app_results(self):
+        self.configured.side_effect = ValueError("Invalid dev config")
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), \
+                patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover", return_value={}), \
+                patch.object(app, "update", return_value={"results": [{"name": "app-store", "status": "completed"}]}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.main(["--json"]), 2)
+            data = json.loads(out.getvalue())["data"]
+            self.assertEqual(data["results"][0]["status"], "completed")
+            self.assertIn("Invalid dev config", str(data["dev"]["errors"]))
+            self.configured.assert_called_once_with("update")
+
+    def test_configured_targets_follow_the_main_command_and_report_their_own_status(self):
+        row = {"name": "pyenv:3.12", "status": "available", "current": "3.12.1", "latest": "3.12.2"}
+        self.configured.return_value = ({"kind": "dev", "action": "check", "results": [row], "errors": []}, 0)
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app, "discover", return_value={}), \
+                patch.object(app, "check_updates", return_value={"checks": [], "errors": []}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.main(["check", "--json"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["data"]["dev"]["results"], [row])
+        self.configured.assert_called_once_with("check")
+        self.configured.return_value = ({"kind": "dev", "action": "update", "errors": ["dev target failed"],
+                                         "results": [{"name": "fastapi", "status": "action_required",
+                                                      "reason": "New dependencies require review"}]}, 2)
+        with patch.object(app.sys, "platform", "darwin"), patch.object(app.os, "geteuid", return_value=501), \
+                patch.object(app, "HOME_DIR", self.root), patch.object(app, "discover", return_value={}), \
+                patch.object(app, "update", return_value={"results": []}), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.main([]), 2)
+        self.assertIn("New dependencies require review", out.getvalue())
+        self.configured.assert_called_with("update")
 
     def test_skill_catalog_and_find_are_read_only(self):
         skill = self.root / ".codex/skills/scientific-visualization"
@@ -245,7 +479,7 @@ class AppUpdaterTests(unittest.TestCase):
                 patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": [], "untracked": []}) as manage:
             result = app.update({"apps": []})
         discover.assert_called_once_with(include_formulae=False)
-        execute.assert_any_call(["brew", "upgrade", "--formula"])
+        execute.assert_any_call(["brew", "upgrade", "--formula"], "Updating Homebrew packages", verbose=False)
         manage.assert_called_once_with("update", app.HOME_DIR, verbose=False)
         self.assertEqual(result["results"][-1]["name"], "agent-skills")
 

@@ -329,6 +329,23 @@ class ChannelTests(unittest.TestCase):
                 self.assertFalse(any("--cask" in c for c in self.commands))
                 self.assertIn("action_required", [r["status"] for r in data["results"]])
 
+    def test_unselected_receipts_cannot_both_upgrade_one_app(self):
+        self.config.unlink()
+        self.cask["auto_updates"] = False
+        other = dict(self.cask, token="other", full_token="other")
+        original = self.capture
+        def capture(cmd, **kwargs):
+            if cmd[:2] == ["brew", "info"]:
+                return json.dumps({"casks": [self.cask, other]})
+            if cmd[:2] == ["brew", "outdated"]:
+                return json.dumps({"casks": [{"name": n} for n in ("claude", "other", "allowed")]})
+            return original(cmd, **kwargs)
+        with patch.object(self, "capture", capture):
+            self.assertTrue(self.run_cli(check=True)["errors"])
+            self.assertIn("action_required", [r["status"] for r in self.run_cli()["results"]])
+        self.assertEqual([cmd for cmd in self.commands if "--cask" in cmd],
+                         [["brew", "upgrade", "--cask", "allowed"]])
+
     def test_receipt_redirect_is_rejected(self):
         original = self.receipt.rename(self.room / "other.json")
         self.receipt.symlink_to(original)
@@ -358,3 +375,153 @@ class ChannelTests(unittest.TestCase):
                 patch.object(app, "app_info", side_effect=lambda path: dict(self.info) if path == target else None):
             row, = app.discover()["apps"]
         self.assertEqual(row["source"], "vendor")
+
+
+class NewAppTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.apps = self.home / "Applications"
+        self.bundle = self.apps / "New Tool.app"
+        self.bundle.mkdir(parents=True)
+        self.cache = self.home / "Library/Caches/Homebrew"
+        index = self.cache / "api/cask_names.txt"
+        index.parent.mkdir(parents=True)
+        index.write_text("new-tool\n")
+        self.info = dict(name="New Tool", path=str(self.bundle), version="1.0", bundle_id="com.example.newtool",
+                         app_store=False, update_feed="")
+        self.cask = dict(token="new-tool", full_token="new-tool", tap="homebrew/cask", version="1.0",
+                         sha256="a" * 64, installed=None, auto_updates=None,
+                         artifacts=[{"app": [self.bundle.name], "target": str(self.bundle)},
+                                    {"uninstall": [{"quit": self.info["bundle_id"]}]}])
+        self.store = []
+        self.commands = []
+        self.registered = False
+        self.signed = True
+        for ctx in (patch.object(app, "HOME_DIR", self.home), patch.object(app, "APP_DIRS", (self.apps,)),
+                    patch.dict(app.os.environ, HOMEBREW_CACHE=str(self.cache)),
+                    patch.object(app, "app_info", side_effect=lambda path: dict(self.info)),
+                    patch.object(app, "capture", side_effect=self.capture),
+                    patch.object(app, "execute", side_effect=self.execute),
+                    patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": []})):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def capture(self, cmd, **kwargs):
+        if cmd[0] == "mas":
+            return json.dumps(self.store)
+        if cmd[:2] == ["brew", "info"]:
+            if "--installed" in cmd:
+                return json.dumps({"casks": [self.cask] if self.registered else []})
+            self.assertEqual(cmd[-1], "homebrew/cask/new-tool")
+            return json.dumps({"casks": [self.cask]})
+        if cmd[:2] == ["brew", "outdated"]:
+            return json.dumps({"casks": [{"name": "new-tool"}] if self.registered else []})
+        if cmd[0] in ("codesign", "spctl"):
+            if not self.signed:
+                raise RuntimeError("unsigned")
+            return ""
+        raise AssertionError(cmd)
+
+    def execute(self, cmd, *args, **kwargs):
+        self.commands.append(cmd)
+        if "--adopt" in cmd:
+            self.registered = True
+            self.cask["installed"] = "1.0"
+        return 0
+
+    def test_new_manual_install_is_registered_once_then_owned_by_brew(self):
+        inventory = app.discover()
+        self.assertEqual(inventory["apps"][0]["source"], "homebrew-candidate")
+        preview = app.check_updates(inventory)
+        self.assertTrue(preview["checks"][-1]["will_register"])
+        with patch.object(app.ui, "plain_line") as line:
+            app.human_output(preview)
+            line.assert_any_call("Will register with Homebrew · New Tool")
+        self.assertEqual(self.commands, [])
+        self.assertIn("adopted", [r["status"] for r in app.update(inventory)["results"]])
+        self.assertEqual([cmd for cmd in self.commands if "--cask" in cmd],
+                         [["brew", "install", "--cask", "--adopt", "--require-sha", "homebrew/cask/new-tool"]])
+        self.assertEqual(app.discover()["apps"][0]["source"], "homebrew")
+        app.update(app.discover())
+        self.assertEqual(sum("--adopt" in cmd for cmd in self.commands), 1)
+        self.assertIn(["brew", "upgrade", "--cask"], self.commands)
+
+    def test_name_alone_is_insufficient_or_another_channel_owns_app(self):
+        original = self.cask
+        artifact = original["artifacts"][0]
+        for change in (dict(artifacts=[artifact]), dict(artifacts=[artifact, {"uninstall": [{"quit": "other"}]}]),
+                       dict(artifacts=original["artifacts"] + [{"pkg": ["extra.pkg"]}]),
+                       dict(tap="third/party"), dict(sha256="no_check"), dict(pinned=True),
+                       dict(auto_updates=True), dict(version="1.1"), dict(installed="1.0")):
+            with self.subTest(change=change):
+                self.cask = dict(original, **change)
+                self.assertEqual(app.discover()["apps"][0]["source"], "vendor")
+        self.cask = original
+        self.signed = False
+        self.assertEqual(app.discover()["apps"][0]["source"], "vendor")
+        self.signed = True
+        self.info["update_feed"] = "https://example.org"
+        self.assertEqual(app.discover()["apps"][0]["source"], "vendor")
+        self.info["update_feed"] = ""
+        self.store = [{"bundleID": self.info["bundle_id"]}]
+        self.assertEqual(app.discover()["apps"][0]["source"], "app-store")
+        self.store.clear()
+        with patch.object(app, "user_excluded_casks", return_value={"new-tool"}):
+            self.assertNotEqual(app.discover()["apps"][0]["source"], "homebrew-candidate")
+        self.assertEqual(self.commands, [])
+
+    def test_package_receipt_prevents_second_direct_install_and_yields_to_store(self):
+        self.registered = True
+        self.info.update(bundle_id="com.fortinet.FortiClient")
+        self.cask.update(token="forticlient-vpn", full_token="forticlient-vpn", installed="1.0",
+                         artifacts=[{"pkg": ["Client.pkg"]}])
+        inventory = app.discover()
+        self.assertEqual(inventory["apps"][0]["source"], "homebrew")
+        with patch.object(app, "vendor_update") as direct:
+            app.update(inventory)
+            direct.assert_not_called()
+        self.store = [{"bundleID": self.info["bundle_id"]}]
+        inventory = app.discover()
+        self.assertEqual(inventory["apps"][0]["source"], "app-store")
+        self.assertIn("forticlient-vpn", app.excluded_casks(inventory))
+
+    def test_known_bundle_still_needs_verified_official_cask(self):
+        with patch.dict(app.BREW_APPS, {self.info["bundle_id"]: "new-tool"}):
+            candidate = app.discover()["apps"][0]
+            self.assertNotIn("catalog_sha256", candidate)
+            self.cask["tap"] = "other/tap"
+            with self.assertRaises(ValueError):
+                app.safe_adopt(candidate, explicit=False)
+            self.assertEqual(self.commands, [])
+
+    def test_owner_change_after_discovery_stops_adoption(self):
+        candidate = app.discover()["apps"][0]
+        self.store.append({"bundleID": self.info["bundle_id"]})
+        with self.assertRaisesRegex(RuntimeError, "channel changed"):
+            app.safe_adopt(candidate, explicit=False)
+        self.assertEqual(self.commands, [])
+
+    def test_duplicate_or_unavailable_catalog_leaves_vendor_in_charge(self):
+        original = self.capture
+        def capture(cmd, **kwargs):
+            if cmd[-1] == "homebrew/cask/new-tool":
+                raise app.subprocess.TimeoutExpired(cmd, 20)
+            return original(cmd, **kwargs)
+        with patch.object(app, "capture", side_effect=capture):
+            self.assertEqual(app.discover()["apps"][0]["source"], "vendor")
+        (self.apps / "Another Copy.app").mkdir()
+        self.assertEqual(app.discover()["counts"], {"vendor": 2})
+        self.assertEqual(self.commands, [])
+
+    def test_changed_catalog_or_app_never_triggers_install(self):
+        candidate = app.discover()["apps"][0]
+        self.assertEqual(candidate["source"], "homebrew-candidate")
+        for change in ({"sha256": "b" * 64}, {"tap": "other/tap"}):
+            with patch.dict(self.cask, change), self.assertRaises((RuntimeError, ValueError)):
+                app.safe_adopt(candidate, explicit=False)
+        self.info["app_store"] = True
+        with self.assertRaises(RuntimeError):
+            app.safe_adopt(candidate, explicit=False)
+        self.assertEqual(self.commands, [])

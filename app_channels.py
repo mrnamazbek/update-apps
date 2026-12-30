@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from pathlib import Path
 
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_@.+-]*")
@@ -47,6 +48,10 @@ NATIVE = {
 
 
 def channel(app):
+    if app.get("ownership_conflict"):
+        return app["ownership_conflict"]
+    if "catalog_sha256" in app:
+        return "Homebrew · eligible for registration"
     if "managed_cask" in app:
         return app["updater"] + " · " + app["managed_cask"]["status"] + " · when closed"
     if app["source"] in ("vendor", "homebrew-candidate") or app.get("auto_updates"):
@@ -123,6 +128,92 @@ def _artifacts(items, path, prefix, identity):
                 raise ValueError("Another tool owns the helper link")
             continue
         raise ValueError("Additional installer actions require manual review")
+
+
+def _catalog_tokens(home):
+    """Only use the local name index for hints. Never install from this file."""
+    cache = Path(os.environ.get("HOMEBREW_CACHE") or home / "Library/Caches/Homebrew")
+    path = cache / "api/cask_names.txt"
+    try:
+        if path.is_absolute() and path.is_file() and not path.is_symlink() and path.stat().st_size <= 2_000_000:
+            return set(path.read_text(encoding="utf-8").splitlines())
+    except (OSError, UnicodeError):
+        pass
+    return set()
+
+
+def verify_candidate(app, cask, root, capture, *, known=False):
+    """Require an exact signed bundle and a plain official single-app cask."""
+    path, token, identity = Path(app["path"]), app["updater"], app["bundle_id"]
+    version = cask["version"].split(",")[0]
+    if (path.parent != root or path.resolve() != path or not path.is_dir()
+            or app.get("app_store") or app.get("duplicate_paths") or app.get("update_feed")
+            or any((path / "Contents/Frameworks" / fw).exists() for fw in ("Sparkle.framework", "Squirrel.framework"))
+            or not re.fullmatch(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+", identity)
+            or cask["tap"] != "homebrew/cask" or cask["full_token"] != token or cask["token"] != token
+            or any(cask.get(key) for key in ("installed", "pinned", "pinned_version", "disabled", "deprecated",
+                                              "auto_updates", "ruby_source_required", "conflicts_with"))
+            or set(cask.get("depends_on") or {}) - {"macos", "arch"}
+            or not re.fullmatch(r"[a-fA-F0-9]{64}", cask["sha256"])
+            or app.get("catalog_sha256", cask["sha256"]) != cask["sha256"]
+            or version != app["version"] or not re.fullmatch(r"\d+(?:\.\d+)*", version)):
+        raise ValueError("Cannot verify the installed app and Homebrew release")
+    artifacts = cask["artifacts"]
+    if any(set(a) - {"app", "target", "uninstall", "zap"} for a in artifacts):
+        raise ValueError("Additional installer actions require review")
+    if not any(a.get("target") == str(path) and "app" in a for a in artifacts):
+        raise ValueError("Homebrew did not confirm the exact install path")
+    _artifacts(artifacts, path, root, identity)
+    requirement = 'anchor apple generic and identifier "' + identity + '"'
+    if token in PROFILES:
+        name, expected, team = PROFILES[token]
+        if identity != expected or path.name != name + ".app":
+            raise ValueError("Unexpected app identity")
+        requirement += ' and certificate leaf[subject.OU] = "' + team + '"'
+    elif not known and not any(step["quit"] in (identity, [identity])
+                               for a in artifacts for step in a.get("uninstall", [])):
+        raise ValueError("Homebrew does not confirm the bundle identifier")
+    capture(["codesign", "--verify", "--deep", "--strict", "-R", "=" + requirement, str(path)])
+    capture(["spctl", "--assess", "--type", "execute", str(path)])
+
+
+def identify_manual(apps, root, home, blocked, capture):
+    """An optional catalog miss leaves the app with its vendor."""
+    tokens = _catalog_tokens(home)
+    profiles = {identity: token for token, (_, identity, _) in PROFILES.items()}
+    hints = {}
+    for app in apps:
+        identity, path = app["bundle_id"], Path(app["path"])
+        if (app["source"] != "vendor" or path.parent != root or not isinstance(identity, str)
+                or not identity or identity in NATIVE or identity.startswith("local.")
+                or app.get("update_feed") or app.get("duplicate_paths")):
+            continue
+        name = path.stem.lower()
+        matches = {profiles[identity]} if identity in profiles else (
+            {name.replace(" ", "-"), name.replace(" ", "")} & tokens)
+        if len(matches) == 1:
+            token = matches.pop()
+            if TOKEN.fullmatch(token) and token not in blocked:
+                hints.setdefault(token, []).append(app)
+    unique = {key: rows[0] for key, rows in hints.items() if len(rows) == 1}
+    if not unique:
+        return
+    # One metadata query, independent of how many manual apps are present.
+    args = ["homebrew/cask/" + key for key in sorted(unique)]
+    try:
+        casks = json.loads(capture(["brew", "info", "--cask", "--json=v2", *args], timeout=20))["casks"]
+        if not isinstance(casks, list) or any(not isinstance(c, dict) for c in casks):
+            return
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return
+    for token, app in unique.items():
+        try:
+            cask, = [c for c in casks if c.get("token") == token]
+            verify_candidate(dict(app, updater=token), cask, root, capture)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, IndexError,
+                subprocess.TimeoutExpired):
+            continue
+        app.update(source="homebrew-candidate", updater=token, catalog_sha256=cask["sha256"])
 
 
 def _check_receipt(receipt, version, path, room, identity):

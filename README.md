@@ -8,6 +8,7 @@ update-apps check    # See available updates
 update-apps          # Run supported updates
 update-apps list     # See which updater manages each app
 update-apps skills check   # Preview agent skill updates across IDEs
+update-apps dev list       # Show developer tools and configured libraries
 ```
 
 `update-apps` is an independent orchestrator. It calls **Homebrew** and **MAS**
@@ -18,7 +19,7 @@ candidates, vendor-installer steps, and unsupported apps are reported separately
 ## Terminal preview
 
 `update-apps check` groups pending updates by source. Failures and manual steps
-appear first. The summary also covers managed agent skills.
+appear first. The summary also covers managed agent skills and configured developer tools.
 
 ```text
   update-apps  /  Check  ────────────────────────────────
@@ -77,46 +78,143 @@ or recurring task is installed.
 
 ## Coverage
 
+### What happens after you install something?
+
+Run `update-apps check` to preview the next run. Run `update-apps` to apply it.
+The tool rebuilds its inventory each time you run it.
+
+- **Homebrew and Mac App Store.** Eligible new installations join the next
+  update automatically. Use `update-apps list` to see which channel owns each app.
+- **Manual installs.** A preview can show **Register with Homebrew**. That
+  means the installed version matches a verified cask. Registration keeps
+  the existing app in place. Future upgrades go through Homebrew.
+- **Python.** In a standalone environment configured for
+  [compatible libraries](#languages-and-libraries), newly installed packages
+  join the next scan. Use `update-apps dev list` to inspect that selection.
+- **Agent skills.** Registered gstack installations and configured skill
+  sources participate in the same run. Use `update-apps skills check --verbose`
+  to inspect individual sources and links.
+
+If two Homebrew receipts claim one app, the updater skips both, reports
+the conflict and continues with unrelated updates.
+
 | Source | Behavior |
 | --- | --- |
 | Installed Homebrew formulae | Runs `brew upgrade --formula` |
-| Installed Homebrew casks | Updates eligible casks and leaves self-updating apps with their vendors by default |
+| Installed Homebrew casks | Repairs eligible missing bundles first, then upgrades other eligible casks |
 | [Selected closed apps](#update-selected-apps-when-they-are-closed) | Checks the installed version and upgrades supported apps individually |
+| Developer tools | Updates selected runtime lines and libraries in explicitly configured virtual environments |
 | Eligible Mac App Store apps | Runs `mas update` |
-| Recognized manual desktop apps | Attempts adoption for eligible matching apps |
+| Recognized manual desktop apps | [Registers verified matches](#adopting-existing-apps) without replacing the existing app |
 | DuoBar | Checks stable releases and installs a verified app update |
 | Insomnia keep-awake utility | Checks stable releases; opens vendor instructions when an update is needed |
 | FortiClient VPN-only | Checks the official download; opens its verified installer when an update is needed |
 | Other vendor-managed apps | Listed explicitly; use their existing updater |
 | macOS system apps and iOS/iPadOS apps | Listed separately; this command does not update them |
+| Agent skills | Checks registered gstack installs and source-verified catalog skills across IDEs |
 
-Run `update-apps list` for the actual coverage on your Mac. This is not a promise
-that every installed application can be updated automatically.
+### Recovering a missing Homebrew app
+
+`update-apps list`, `check` and `update --dry-run` compare registered Homebrew
+app targets with the filesystem, even when Homebrew reports no outdated casks.
+JSON includes `cask_repairs`. A normal run repairs each eligible missing app
+once with a checksum-required Homebrew reinstall. A missing bundle can be
+restored even if the app normally updates itself. To keep an app removed,
+unregister its cask in Homebrew. Pinning the cask blocks automatic repair.
+
+To exclude a cask from adoption, automatic repair and upgrades on this Mac,
+add its unqualified Homebrew token (for example, `cisco-jabber`) on its own line
+in `~/.config/update-apps/excluded-casks.txt`. Remove that line to opt back in.
+`update-apps --json list` reports these tokens in `excluded_casks`. The file
+only affects Homebrew casks managed through `update-apps`. It leaves standalone
+Homebrew commands, App Store updates and vendor installers unchanged.
+
+Recovery requires a matching Homebrew receipt, a trusted source and one missing
+app in an Applications directory. Only simple app installs with optional helper
+links and quit directives qualify. Existing bundles, ambiguous ownership, moved
+copies detected by name or identifier, unsafe uninstall steps, native installers
+and multi-app casks require review. The updater skips those casks in the batch
+upgrade and continues with other tools.
+
+The repair leaves settings and data in place. It never uses `--force` or
+[`--zap`](https://docs.brew.sh/Manpage),
+never launches the restored app, and verifies its bundle, signature, Gatekeeper
+assessment, helper links and Homebrew version before reporting `repaired`.
+It does not back up arbitrary application data or scan unrelated directories.
+
+### Languages and libraries
+
+```sh
+update-apps dev list
+update-apps dev check --runtime brew:node
+update-apps dev check --venv ~/global_venv --package fastapi
+update-apps dev update --dry-run --venv ~/global_venv --package fastapi
+```
+
+Ordinary updates already cover installed Homebrew formulae, including Python
+and Node.js. Add explicit targets to `~/.config/update-apps/dev.json` to
+include other runtimes or virtual environments in `check` and `update`.
+See [developer targets and safety checks](DEVELOPMENT.md) for the format,
+supported managers and dependency rules. Select a standalone virtual environment
+explicitly. Set `"packages": "all-compatible"` in that environment's entry
+to include newly installed compatible Python libraries on the next run.
+Explicit package lists keep their original scope. The updater skips
+environments with project or lock files.
+
+For example, this entry in the `environments` array of `dev.json` includes
+a standalone environment. Keep any other entries you already use.
+
+```json
+{"venv": "~/global_venv", "packages": "all-compatible", "allow_new_deps": false}
+```
+
+The resolver stays within each installed library's major version and holds
+protected dependencies fixed. This example asks for review if an upgrade
+would add a dependency. A changed environment gets a backup before installation.
+Check the reported backup path and run your own application tests before
+discarding it. A successful dependency check cannot guarantee API compatibility.
 
 ### Adopting existing apps
 
-Some apps are supported by Homebrew but were installed manually. The tool matches
-known **bundle identifiers**, not display names, and attempts adoption only when
-the installed version already matches the current cask. Homebrew must also verify
-the existing app's contents before registering it.
+For manual installs in `/Applications`, the updater checks known bundle
+identifiers and uses Homebrew's local cask index to find additional candidates.
+A filename is only a search hint. Additional candidates require a single
+official cask with a matching app path, bundle identifier and release, a
+download checksum, a valid app signature and Gatekeeper approval. Installers,
+extra artifacts, conflicting owners and apps with recognized self-updaters
+stay outside this automatic registration path.
+
+Homebrew checks the existing app with `--adopt`. A successful registration
+skips that cask in the same run. Future releases use Homebrew. If the local
+index is unavailable, known mappings and existing managers still work.
+An explicit `adopt` command remains available for recognized self-updating
+apps without changing which updater owns their updates.
 
 ```sh
 update-apps adopt stats --dry-run
 update-apps adopt stats
 ```
 
-If versions differ, contents do not match, or a cask requires a native installer,
-the tool reports `action_required`. Update that app through its own updater first,
-then rerun adoption. There is no forced replacement, edition switch, or automatic
-uninstallation to bypass a mismatch.
+If versions differ, update through the existing channel first. A vendor
+installer stays with the vendor. An unmatched catalog entry remains
+unmanaged by Homebrew. If an attempted registration fails, review the
+message before retrying. The tool never forces a replacement to make a match.
+
+Repeating adoption of an already registered app succeeds with `already_managed`
+and performs no installation or download.
 
 The mapping includes tools such as Stats, Mos, Chrome, Edge, Obsidian, Cursor,
 JetBrains Toolbox, and others. It preserves existing Homebrew pins, tap trust,
 and selected stable/beta casks.
 
-Apps that update themselves require an explicit adoption request. Apps that
-need a vendor installer stay on their existing channel. A registration and
-a targeted upgrade are separate operations.
+### Apps that update themselves and repeated runs
+
+Chrome and other casks declaring `auto_updates true` use the app's own updater.
+A Homebrew registration describes the same app bundle; it is not a second app.
+The default command leaves present bundles alone, including when a shell has enabled
+Homebrew's greedy upgrade settings. `list` identifies them and update results
+include them among vendor-managed apps. Their native updater must finish any
+pending update or restart.
 
 ### Update selected apps when they are closed
 
@@ -371,6 +469,7 @@ update-apps                              # Update all supported tools
 update-apps check                        # Read-only preview
 update-apps update --dry-run              # Same preview
 update-apps list                         # Inventory and update sources
+update-apps dev check                    # Preview configured developer updates
 update-apps resolve Insomnia              # Resolve an installed app's identity
 update-apps adopt stats --dry-run          # Preview Homebrew adoption
 update-apps adopt stats                   # Register an exact matching app
