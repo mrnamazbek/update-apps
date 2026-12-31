@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rustyard Tools"
+  short_description: "Choose a local Mac tool for the current task"
+  default_prompt: "Use $rustyard-tools to select an available local tool for this task."

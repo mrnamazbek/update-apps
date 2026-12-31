@@ -27,4 +27,4 @@ Repository = "https://github.com/mrnamazbek/update-apps"
 Issues = "https://github.com/mrnamazbek/update-apps/issues"
 
 [tool.setuptools]
-py-modules = ["update_apps", "update_apps_ui", "app_channels", "cask_repair", "dev_updates", "skill_updates", "skill_merge", "skill_sources", "skill_index"]
+py-modules = ["update_apps", "update_apps_ui", "app_channels", "cask_repair", "dev_updates", "rustyard", "skill_updates", "skill_merge", "skill_sources", "skill_index"]

@@ -486,6 +486,35 @@ first when deciding when to update work tools. No VPN connection or reboot is
 initiated automatically. Concurrent mutating invocations are blocked by a local
 lock in `~/Library/Caches/update-apps/`.
 
+### Optional Rustyard discovery
+
+```sh
+update-apps rustyard sync --dry-run   # Offline preview
+update-apps rustyard sync             # First download or manual refresh
+update-apps rustyard status           # Cache and executable paths
+update-apps rustyard find grep        # Search macOS apps and replacements
+update-apps --json rustyard route csv-check
+```
+
+Sync downloads [one public index](https://rustyard.store/api/v1/apps.json).
+Queries, local paths and inventory stay on the Mac. The first successful sync
+opts this user into a refresh on the next full update after seven days.
+Failures keep the previous index and allow a retry on the next full update.
+Move `~/.local/state/update-apps/rustyard.json` aside to opt out. No timer,
+service, dependency or additional installer is used. Preview, targeted updates
+and search never refresh Rustyard.
+
+`find` returns up to eight suggestions, excluding archived and flagged entries.
+`route` uses the [task IDs in rustyard-tools](skills/rustyard-tools/SKILL.md)
+and a small local executable list. No downloaded commands are executed.
+Use only an appropriate `available` result within the existing permissions.
+Treat `missing`, `review` and a null match as suggestions only. The catalog's
+`verified_build` flag does not authenticate a local binary. Document searches
+require a separate local `rga-private` wrapper. The skill is optional and
+installing the CLI alone leaves IDE settings unchanged.
+See the [paired agent trials](RUSTYARD-TRIAL.md) for measured latency, memory,
+token usage and sandbox limitations.
+
 ## JSON, exit codes, and authentication
 
 The CLI owns the outer envelope; provider-specific data is nested under `data`:

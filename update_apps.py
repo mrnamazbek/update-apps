@@ -24,6 +24,7 @@ from pathlib import Path
 import app_channels
 import cask_repair
 import dev_updates
+import rustyard
 import skill_index
 import skill_sources
 import skill_updates
@@ -141,6 +142,19 @@ def update_lock():
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def atomic_write_json(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".recovery-", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump(value, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def numeric_version(version):
@@ -908,6 +922,11 @@ def check_panel(data):
 
 
 def human_output(data, compact=False, detailed=False):
+    if data.get("kind") == "rustyard":
+        print(rustyard.human_output(data))
+        return
+    if "rustyard" in data:
+        ui.plain_line("Rustyard — " + data["rustyard"])
     if compact:
         return
     if data.get("kind") == "support":
@@ -1100,6 +1119,7 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="Show detailed results and provider logs")
     subs = parser.add_subparsers(dest="command")
     dev_updates.add_parser(subs)
+    rustyard.add_parser(subs)
     subs.add_parser("doctor", help="Check required tools and explain authentication")
     subs.add_parser("support", help="Show Update Receipt, coffee and project links offline")
     subs.add_parser("list", help="List installed apps, identities and updater coverage")
@@ -1135,13 +1155,17 @@ def main(argv=None):
         command = args.command or "update"
         read_only = (command in ("doctor", "support", "request", "list", "resolve", "check")
                      or getattr(args, "dry_run", False)
+                     or command == "rustyard" and args.action != "sync"
                      or command in ("skills", "dev") and args.action != "update")
         if command not in ("doctor", "support", "request") and sys.platform != "darwin":
             raise RuntimeError("App management requires macOS; --help and doctor work on other platforms")
         if not read_only and os.geteuid() == 0:
             raise RuntimeError("Run update-apps as your normal user; package managers request administrator access when needed")
         exit_code = 0
-        if command == "dev":
+        if command == "rustyard":
+            with contextlib.nullcontext() if read_only else update_lock():
+                data = rustyard.run(args, HOME_DIR, atomic_write_json)
+        elif command == "dev":
             with contextlib.nullcontext() if read_only else update_lock():
                 data, exit_code = dev_updates.run(args)
         elif command == "doctor":
@@ -1196,6 +1220,9 @@ def main(argv=None):
                 else:
                     data = update(inventory, verbose=verbose)
                     include_configured_dev(data, "update")
+                    refresh = rustyard.auto_sync(HOME_DIR, atomic_write_json)
+                    if refresh:
+                        data["rustyard"] = refresh
         incomplete = bool(exit_code or data.get("errors")) or any(item.get("status") in ("failed", "action_required") for item in data.get("results", []))
         if "ready" in data and not data["ready"]:
             incomplete = True
