@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,6 +46,10 @@ class ChannelTests(unittest.TestCase):
         self.processes = "/sbin/launchd\n"
         self.store = []
         self.commands = []
+        self.incoming_version = "2.0"
+        self.build = patch.object(app.app_channels, "_signed_build", return_value="a" * 40)
+        self.addCleanup(self.build.stop)
+        self.signed_build = self.build.start()
 
     def capture(self, cmd, **kwargs):
         if cmd[:2] == ["mas", "list"]:
@@ -60,6 +65,9 @@ class ChannelTests(unittest.TestCase):
             return str(self.home)
         if cmd == ["brew", "--cache", "--cask", "homebrew/cask/claude"]:
             return str(self.archive)
+        if cmd[0] == "/usr/bin/ditto":
+            (Path(cmd[-1]) / self.path.name).mkdir()
+            return ""
         if cmd[0] == "/bin/ps":
             return self.processes
         if cmd[1] == "outdated":
@@ -84,10 +92,138 @@ class ChannelTests(unittest.TestCase):
         with patch.object(app, "app_info", side_effect=lambda p: dict(self.info)), \
                 patch.object(app, "execute", side_effect=execute), \
                 patch.object(app, "capture", side_effect=self.capture), \
-                patch.object(app, "verify_app", side_effect=lambda *a: dict(self.info)), \
+                patch.object(app, "verify_app", side_effect=self.verify), \
                 patch.object(app.skill_updates, "manage", return_value={"results": [], "broken": []}):
             inventory = app.discover()
             return app.check_updates(inventory) if check else app.update(inventory)
+
+    def verify(self, path, identity, team):
+        self.assertEqual((identity, team), app.app_channels.PROFILES["claude"][1:])
+        if path == self.path:
+            return dict(self.info)
+        self.assertTrue(path.is_dir())
+        return dict(self.info, version=self.incoming_version)
+
+    def test_incoming_signature_or_version_failure_stops_before_install(self):
+        def reject(path, *args):
+            if path != self.path:
+                raise RuntimeError("publisher mismatch")
+            return dict(self.info)
+
+        with patch.object(self, "verify", reject):
+            data = self.run_cli()
+        self.assertTrue(any("publisher mismatch" in r.get("reason", "") for r in data["results"]))
+        self.incoming_version = "2.1"
+        data = self.run_cli()
+        self.assertTrue(any("version" in r.get("reason", "") for r in data["results"]))
+        self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_disk_image_metadata_changes_only_touch_the_private_copy(self):
+        self.archive = self.archive.rename(self.archive.with_suffix(".dmg"))
+        original = self.capture
+        mounts = []
+        images = []
+
+        def capture(cmd, **kwargs):
+            if cmd[:2] == ["/usr/bin/hdiutil", "attach"]:
+                self.assertIn("-readonly", cmd)
+                image = Path(cmd[-1])
+                images.append(image)
+                self.assertNotEqual(image, self.archive)
+                self.assertEqual(image.read_bytes(), self.archive.read_bytes())
+                image.touch()
+                mounts.append(Path(cmd[-2]))
+                (mounts[0] / self.path.name).mkdir()
+                return ""
+            if cmd[:2] == ["/usr/bin/hdiutil", "detach"]:
+                self.assertEqual(cmd[-1], str(mounts[0]))
+                (mounts.pop() / self.path.name).rmdir()
+                return ""
+            return original(cmd, **kwargs)
+
+        with patch.object(self, "capture", capture):
+            self.incoming_version = "1.0"
+            self.assertIn("failed", [r["status"] for r in self.run_cli()["results"]])
+            self.incoming_version = "2.0"
+            self.assertIn("updated", [r["status"] for r in self.run_cli()["results"]])
+        self.assertFalse(mounts)
+        self.assertEqual(len(images), 2)
+        self.assertFalse(any(image.exists() for image in images))
+
+    def test_same_version_different_signed_build_cannot_report_success(self):
+        self.signed_build.side_effect = ["a" * 40, "b" * 40]
+        result = self.run_cli()
+        self.assertTrue(any(r["status"] == "failed" and "build" in r["reason"] for r in result["results"]))
+
+    def test_changed_url_or_artifact_plan_stops_upgrade_even_if_checksum_matches(self):
+        original = self.capture
+        for key, value in (("url", "https://example.org/other.zip"),
+                           ("artifacts", [{"app": ["Claude.app"]},
+                                          {"uninstall": [{"quit": self.info["bundle_id"]}]}])):
+            def capture(cmd, **kwargs):
+                if cmd[:2] == ["brew", "fetch"]:
+                    self.cask[key] = value
+                return original(cmd, **kwargs)
+
+            with self.subTest(key=key), patch.object(self, "capture", capture):
+                data = self.run_cli()
+                self.assertIn("failed", [r["status"] for r in data["results"]])
+                self.assertFalse(any("--cask" in c for c in self.commands))
+
+    def test_final_receipt_must_match_selected_actions(self):
+        self.previous["uninstall_artifacts"] = [{"app": ["Claude.app"]},
+                                                 {"uninstall": [{"quit": self.info["bundle_id"]}]}]
+        result = self.run_cli()
+        self.assertTrue(any(r["status"] == "failed" and "receipt" in r["reason"] for r in result["results"]))
+
+    def test_download_and_receipt_must_be_single_link_files(self):
+        for item in (self.archive, self.receipt):
+            alias = item.with_suffix(".alias")
+            os.link(item, alias)
+            try:
+                data = self.run_cli()
+                self.assertTrue(any(r["status"] in ("action_required", "failed") for r in data["results"]))
+                self.assertFalse(any("--cask" in c for c in self.commands))
+            finally:
+                alias.unlink()
+
+    def test_new_parent_permissions_are_checked_above_caskroom(self):
+        self.home.chmod(0o777)
+        data = self.run_cli()
+        self.assertIn("failed", [r["status"] for r in data["results"]])
+        self.assertFalse(self.fetches)
+
+    def test_mac_acl_denies_are_not_write_grants(self):
+        app.app_channels._check_acl(" 0: group:everyone deny delete\n 1: user:local allow read,execute")
+        for permission in ("write", "add_file", "writeattr", "delete_child", "writesecurity"):
+            with self.assertRaisesRegex(ValueError, "ACL"):
+                app.app_channels._check_acl(" 0: group:staff inherited allow read," + permission)
+
+    def test_new_helper_needs_a_trusted_destination_before_fetch(self):
+        helper = self.path / "Contents/cli"
+        self.cask["artifacts"].append({"binary": [str(helper)]})
+        (self.home / "bin").symlink_to(self.home / "downloads")
+        data = self.run_cli()
+        self.assertIn("failed", [r["status"] for r in data["results"]])
+        self.assertFalse(self.fetches)
+
+    def test_helper_path_and_link_are_rechecked(self):
+        helper = self.path / "Contents/cli"
+        helper.write_text("helper")
+        link = self.home / "bin/cli"
+        link.parent.mkdir()
+        link.symlink_to(helper)
+        self.cask["artifacts"].append({"binary": [str(helper)]})
+        self.receipt.write_text(json.dumps(self.previous))
+        original = self.capture
+        def capture(cmd, **kwargs):
+            if self.fetches and cmd[0] == "/bin/ps":
+                link.unlink()
+            return original(cmd, **kwargs)
+        with patch.object(self, "capture", capture):
+            result = self.run_cli()
+        self.assertIn("deferred", [r["status"] for r in result["results"]])
+        self.assertFalse(any("--cask" in c for c in self.commands))
 
     def test_preview_and_single_upgrade_no_duplicate_when_receipt_stale(self):
         data = self.run_cli(check=True)
@@ -164,9 +300,10 @@ class ChannelTests(unittest.TestCase):
     def test_receipt_change_during_final_verification_is_reported(self):
         original = app.app_channels._check_receipt
         def check(receipt, version, *args):
-            original(receipt, version, *args)
+            policy = original(receipt, version, *args)
             if version == self.cask["version"]:
                 receipt.write_text(receipt.read_text() + "\n")
+            return policy
 
         with patch.object(app.app_channels, "_check_receipt", side_effect=check):
             data = self.run_cli()

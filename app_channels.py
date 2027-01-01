@@ -7,6 +7,9 @@ import os
 import re
 import stat
 import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_@.+-]*")
@@ -95,6 +98,7 @@ def _artifacts(items, path, prefix, identity):
     """Accept one app, its own quit actions, helper links and inert zap metadata."""
     if not isinstance(items, list) or sum("app" in item for item in items) != 1:
         raise ValueError("Expected exactly one app in the cask and its receipt")
+    actions = {"app": path.name, "quit": [], "helpers": {}}
     for item in items:
         if set(item) == {"zap"}:
             continue  # We never pass --zap.
@@ -104,8 +108,9 @@ def _artifacts(items, path, prefix, identity):
                     raise ValueError("Uninstall hooks require the native updater")
                 ids = step["quit"]
                 ids = [ids] if isinstance(ids, str) else ids
-                if not isinstance(ids, list) or not set(ids) <= {identity, identity + ".helper"}:
+                if not isinstance(ids, list) or not ids or not set(ids) <= {identity, identity + ".helper"}:
                     raise ValueError("Cask may quit an unrelated app")
+                actions["quit"].extend(ids)
             continue
         if set(item) - {"target"} == {"app"}:
             if item["app"] != [path.name] or target(item, path.parent) != path:
@@ -121,13 +126,16 @@ def _artifacts(items, path, prefix, identity):
                     or path / "Contents" not in Path(source).resolve().parents):
                 raise ValueError("Unexpected helper binary")
             link = prefix / "bin" / name
-            if Path(item.get("target", link)) != link:
+            if name in actions["helpers"] or Path(item.get("target", link)) != link:
                 raise ValueError("Unexpected helper location")
             if os.path.lexists(link) and (not link.is_symlink() or not link.is_file()
                                             or link.resolve() != Path(source).resolve()):
                 raise ValueError("Another tool owns the helper link")
+            actions["helpers"][name] = source
             continue
         raise ValueError("Additional installer actions require manual review")
+    actions["quit"].sort()
+    return actions
 
 
 def _catalog_tokens(home):
@@ -219,12 +227,23 @@ def identify_manual(apps, root, home, blocked, capture):
 def _check_receipt(receipt, version, path, room, identity):
     if not room.is_absolute() or receipt.resolve() != receipt:
         raise ValueError("Unexpected receipt path")
-    tab = json.loads(receipt.read_text())
+    stamp = _path_stamp(receipt)
+    with _open_checked(receipt, stamp) as stream:
+        tab = json.load(stream)
+        if _file_stamp(os.fstat(stream.fileno())) != stamp or _path_stamp(receipt) != stamp:
+            raise ValueError("Homebrew receipt changed while reading")
     if (tab["source"]["tap"] != "homebrew/cask" or tab["source"]["version"] != version
             or tab.get("uninstall_flight_blocks") is not False or tab.get("installed_as_dependency")
             or tab.get("installed_on_request") is not True):
         raise ValueError("Unexpected receipt or uninstall hooks")
-    _artifacts(tab["uninstall_artifacts"], path, room.parent, identity)
+    actions = _artifacts(tab["uninstall_artifacts"], path, room.parent, identity)
+    if any(not (room.parent / "bin" / name).is_symlink() for name in actions["helpers"]):
+        raise ValueError("Missing Homebrew helper link")
+    return actions
+
+
+def _digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 def plan(app, cask, root, room, newer, capture):
@@ -246,14 +265,20 @@ def plan(app, cask, root, room, newer, capture):
                 or not re.fullmatch(r"[0-9a-fA-F]{64}", str(cask.get("sha256", "")))):
             raise ValueError("Disabled, deprecated or unverified cask")
         receipt = room / token / ".metadata/INSTALL_RECEIPT.json"
-        _check_receipt(receipt, cask["installed"], path, room, identity)
-        _artifacts(cask["artifacts"], path, room.parent, identity)
+        if (cask.get("ruby_source_required") or cask.get("container")
+                or set(cask.get("depends_on") or {}) - {"macos", "arch"}):
+            raise ValueError("Additional Homebrew installation steps require review")
+        previous = _check_receipt(receipt, cask["installed"], path, room, identity)
+        incoming = _artifacts(cask["artifacts"], path, room.parent, identity)
         latest = cask["version"].split(",")[0]
         if token == "utm":
             latest = re.sub(r"-\d+$", "", latest)
         if not all(re.fullmatch(r"\d+(?:\.\d+)*", v) for v in (latest, app["version"])):
             raise ValueError("Unrecognized stable release version")
-        row.update(latest=latest, sha256=cask["sha256"], release=cask["version"])
+        row.update(latest=latest, sha256=cask["sha256"], release=cask["version"],
+                   actions_sha256=_digest(incoming),
+                   metadata_sha256=_digest([previous, cask.get("url"), cask.get("depends_on")]),
+                   helpers=sorted(previous["helpers"].keys() | incoming["helpers"].keys()))
         available = newer(latest, app["version"])
         if available:
             # Our normal brew environment excludes self-updaters. Expand the
@@ -289,20 +314,69 @@ def _path_stamp(item, *, directory=False):
     return _file_stamp(info)
 
 
-def _installation_stamp(path, receipt):
+def _check_acl(listing):
+    if re.search(r"^\s*\d+:.*\ballow\b.*\b(?:write|append|add_file|add_subdirectory|delete|"
+                 r"delete_child|writeattr|writeextattr|writesecurity|chown)\b", listing, re.MULTILINE):
+        raise ValueError("Unexpected writable ACL on Homebrew path")
+
+
+def _tree_stamp(*files, extra_dirs=()):
+    """Check all containing directories, including the cache and Homebrew prefix."""
+    parents = {item.parent for item in files} | set(extra_dirs)
+    directories = sorted(parents | {p for item in parents for p in item.parents})
+    stamps = []
+    for directory in directories:
+        info = directory.lstat()
+        # System scratch roots can contain private per-user directories.
+        if (directory not in parents and info.st_uid == 0
+                and stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX):
+            continue
+        stamps.append(_path_stamp(directory, directory=True))
+    if sys.platform == "darwin":
+        listing = subprocess.run(["/bin/ls", "-lde", *directories, *files], check=True,
+                                 capture_output=True, text=True, env={"LC_ALL": "C"}, timeout=15)
+        _check_acl(listing.stdout)
+    return tuple(stamps)
+
+
+def _installation_stamp(path, receipt, helpers=()):
     """Detect local changes during preflight. Homebrew owns the subsequent move."""
     plist = path / "Contents/Info.plist"
-    directories = (path.parent, path, plist.parent, receipt.parents[2], receipt.parents[1], receipt.parent)
-    return (tuple(_path_stamp(p, directory=True) for p in directories),
+    links = []
+    targets = []
+    bin_dir = receipt.parents[3] / "bin"
+    for name in helpers:
+        link = bin_dir / name
+        if not os.path.lexists(link):
+            links.append(None)
+            continue
+        info = link.lstat()
+        target = link.resolve(strict=True)
+        if (not stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or path / "Contents" not in target.parents):
+            raise ValueError("Unexpected Homebrew helper link")
+        links.append((_file_stamp(info), _path_stamp(target)))
+        targets.extend((link, target))
+    tree = _tree_stamp(plist, receipt, *targets, extra_dirs=(bin_dir,) if helpers else ())
+    return (tree, tuple(links),
             _file_stamp(path.lstat()), _path_stamp(plist), _path_stamp(receipt))
 
 
 def _download_stamp(archive):
-    return (_path_stamp(archive.parent.parent, directory=True),
-            _path_stamp(archive.parent, directory=True), _path_stamp(archive))
+    stamp = _path_stamp(archive)
+    return (_tree_stamp(archive), stamp)
 
 
-def _fetch_release(cask, sha256, capture):
+@contextmanager
+def _open_checked(path, stamp):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or _file_stamp(opened) != stamp:
+            raise ValueError("Unexpected or changed Homebrew file")
+        yield stream
+
+
+def _fetch_release(cask, sha256, capture, staging):
     """Check the actual download against the digest selected by the inventory."""
     capture(["brew", "fetch", "--cask", cask], timeout=900)
     cache = Path(capture(["brew", "--cache"]).strip())
@@ -311,17 +385,64 @@ def _fetch_release(cask, sha256, capture):
         raise ValueError("Unexpected Homebrew download path")
     stamp = _download_stamp(archive)
     digest = hashlib.sha256()
-    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or _file_stamp(opened) != stamp[-1]:
-            raise ValueError("Homebrew download changed before verification")
+    # Mounting even a read-only DMG can update the image's extended attributes.
+    # Inspect a private copy of exactly the bytes hashed, never the cached path.
+    snapshot = staging / archive.name
+    with _open_checked(archive, stamp[-1]) as stream, snapshot.open("xb") as copy:
         while block := stream.read(1024 * 1024):
             digest.update(block)
+            copy.write(block)
         if _file_stamp(os.fstat(stream.fileno())) != stamp[-1]:
             raise ValueError("Homebrew download changed during verification")
     if digest.hexdigest() != sha256.lower():
         raise ValueError("Homebrew download checksum differs from the selected release")
-    return archive, stamp
+    if _download_stamp(archive) != stamp:
+        raise ValueError("Homebrew download changed during verification")
+    return archive, stamp, snapshot
+
+
+def _signed_build(bundle):
+    """Read the native code directory hash of an already verified app."""
+    result = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=3", bundle],
+                            capture_output=True, text=True, timeout=30, check=True)
+    matches = re.findall(r"^CDHash=([0-9a-f]{40})$", result.stderr, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("Could not identify the signed build")
+    return matches[0]
+
+
+def _verify_payload(archive, token, version, capture, verify):
+    """Inspect the selected bundle privately without launching it."""
+    name, identity, team = PROFILES[token]
+
+    def inspect(root):
+        bundle = root / (name + ".app")
+        if not bundle.is_dir() or bundle.resolve(strict=True) != bundle:
+            raise ValueError("Missing or redirected app in Homebrew download")
+        info = verify(bundle, identity, team)
+        if info["version"] != version or info.get("app_store"):
+            raise ValueError("Unexpected app version or owner in Homebrew download")
+        return _signed_build(bundle)
+
+    if archive.suffix.lower() == ".zip":
+        with tempfile.TemporaryDirectory(prefix="update-apps-") as temp:
+            root = Path(temp).resolve()
+            capture(["/usr/bin/ditto", "-x", "-k", str(archive), str(root)], timeout=600)
+            return inspect(root)
+    if archive.suffix.lower() != ".dmg":
+        raise ValueError("Unrecognized Homebrew archive format")
+    # Never recursively delete a mount point, even if detach fails.
+    mount = Path(tempfile.mkdtemp(prefix="update-apps-")).resolve()
+    try:
+        capture(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+                 "-mountpoint", str(mount), str(archive)], timeout=300)
+        try:
+            return inspect(mount)
+        finally:
+            capture(["/usr/bin/hdiutil", "detach", str(mount)])
+    finally:
+        if mount.exists() and not mount.is_mount():
+            mount.rmdir()
 
 
 def _preflight(app, discover, capture, verify, receipt, initial, archive=None):
@@ -336,8 +457,11 @@ def _preflight(app, discover, capture, verify, receipt, initial, archive=None):
     if fresh.get("managed_cask") != expected or fresh["updater"] != token:
         raise ValueError("App, release or ownership changed during the run")
     if archive is not None:
+        if Path(capture(["brew", "--caskroom"]).strip()) != receipt.parents[2]:
+            raise ValueError("Homebrew installation location changed")
+        cache = Path(capture(["brew", "--cache"]).strip())
         selected = Path(capture(["brew", "--cache", "--cask", "homebrew/cask/" + token]).strip())
-        if selected != archive:
+        if selected != archive or archive.parent != cache / "downloads":
             return dict(expected, status="deferred", reason="Homebrew download changed · retry after rescan")
     before = verify(path, identity, team)
     if before["version"] != expected["installed"] or before.get("app_store"):
@@ -347,7 +471,7 @@ def _preflight(app, discover, capture, verify, receipt, initial, archive=None):
         raise ValueError("Could not check running apps")
     if any(str(path) + "/" in line for line in processes.splitlines()):
         return dict(expected, status="deferred", reason="App is open · retry when closed")
-    if _installation_stamp(path, receipt) != initial:
+    if _installation_stamp(path, receipt, expected["helpers"]) != initial:
         return dict(expected, status="deferred", reason="App or receipt changed · retry after rescan")
     return None
 
@@ -363,12 +487,14 @@ def apply(app, discover, capture, execute, verify, verbose):
     try:
         room = Path(capture(["brew", "--caskroom"]).strip())
         receipt = room / token / ".metadata/INSTALL_RECEIPT.json"
-        initial = _installation_stamp(path, receipt)
+        initial = _installation_stamp(path, receipt, expected["helpers"])
         cask = "homebrew/cask/" + token
         stop = _preflight(app, discover, capture, verify, receipt, initial)
         if stop:
             return stop
-        archive, downloaded = _fetch_release(cask, expected["sha256"], capture)
+        with tempfile.TemporaryDirectory(prefix="update-apps-") as staging:
+            archive, downloaded, snapshot = _fetch_release(cask, expected["sha256"], capture, Path(staging))
+            build = _verify_payload(snapshot, token, expected["latest"], capture, verify)
         # A download may take minutes. Recheck ownership, pins and running apps.
         stop = _preflight(app, discover, capture, verify, receipt, initial, archive)
         if stop:
@@ -383,10 +509,14 @@ def apply(app, discover, capture, execute, verify, verbose):
                        "Updating " + name, verbose=verbose)
         if code:
             raise RuntimeError(f"Homebrew upgrade exited {code}")
-        installed = _installation_stamp(path, receipt)
-        _check_receipt(receipt, expected["release"], path, room, identity)
+        installed = _installation_stamp(path, receipt, expected["helpers"])
+        actions = _check_receipt(receipt, expected["release"], path, room, identity)
+        if _digest(actions) != expected["actions_sha256"]:
+            raise RuntimeError("Homebrew receipt actions changed during installation")
         after = verify(path, identity, team)
-        if _installation_stamp(path, receipt) != installed:
+        if _signed_build(path) != build:
+            raise RuntimeError("Installed signed build differs from the verified download")
+        if _installation_stamp(path, receipt, expected["helpers"]) != installed:
             raise RuntimeError("App or receipt changed during final verification")
         if after["version"] != expected["latest"] or after.get("app_store"):
             raise RuntimeError("Could not verify installed release")

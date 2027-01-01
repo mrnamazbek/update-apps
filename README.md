@@ -252,21 +252,22 @@ The expanded Homebrew lookup is read-only.
    belongs to the selected official cask. It checks the receipt, helper links,
    file ownership and permissions, bundle ID, signing team and Gatekeeper
    assessment. An open app waits until a later run.
-2. **After downloading**, it checks ownership and permissions on the archive
-   and its cache directories. It verifies that the file stays the same while
-   reading it and compares its SHA-256 with the release selected during the
-   scan. A checksum mismatch stops the upgrade.
-3. **Before installation**, it asks Homebrew for the download path again.
-   If Homebrew selects a different path or the verified archive changes or
-   disappears, `update-apps` defers the upgrade. It also rechecks the release,
-   ownership, signature, running apps, app directory, `Contents/Info.plist`
-   and `INSTALL_RECEIPT.json`.
+2. **After downloading**, it checks the cache path, parent directories,
+   ownership, permissions and macOS access control lists. It reads the archive
+   once to verify the selected SHA-256 and make a private temporary copy.
+3. **Before installation**, it unpacks the ZIP or mounts the copied DMG
+   read-only. The app must match the selected version, signed identifier,
+   signing team and Gatekeeper policy. The check records the signed build
+   (CDHash) without launching the app. It removes the temporary copy, then
+   rechecks the release metadata, cache selection, app, receipt, helper links
+   and running processes. A changed or missing download defers the update.
 4. **During installation**, Homebrew receives the specific
-   `homebrew/cask/<token>` with `--require-sha` and `--no-quit`. The checks
-   do not lock files while Homebrew works. Another updater can still change
-   the app after the last check.
-5. **After installation**, `update-apps` checks the app's version and
-   signature again and verifies the exact release in the Homebrew receipt.
+   `homebrew/cask/<token>` with `--require-sha` and `--no-quit`. Homebrew
+   opens the archive itself. These checks cannot lock its cache or prevent
+   another updater from changing files during installation.
+5. **After installation**, the version, signature and CDHash must match
+   the inspected build. The receipt must match the exact release and the
+   approved app, quit actions and helper links. Zap cleanup is never requested.
    If the app or receipt changes during this final check, the result is
    `failed`. The new version may already be installed. Run `update-apps check`
    to rescan before retrying.

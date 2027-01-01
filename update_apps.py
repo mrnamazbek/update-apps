@@ -507,7 +507,10 @@ def verify_app(bundle, bundle_id, team_id):
     if not info or info["bundle_id"] != bundle_id:
         raise RuntimeError("Downloaded app does not match the installed bundle identifier")
     capture(["codesign", "--verify", "--deep", "--strict", str(bundle)])
-    requirement = 'anchor apple generic and certificate leaf[subject.OU] = "' + team_id + '"'
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", bundle_id) or not re.fullmatch(r"[A-Z0-9]{10}", team_id):
+        raise RuntimeError("Invalid app signing identity")
+    requirement = (f'anchor apple generic and identifier "{bundle_id}" '
+                   f'and certificate leaf[subject.OU] = "{team_id}"')
     capture(["codesign", "--verify", "--strict", "-R", "=" + requirement, str(bundle)])
     capture(["spctl", "--assess", "--type", "execute", str(bundle)])
     return info
