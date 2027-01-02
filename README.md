@@ -32,6 +32,23 @@ appear first. The summary also covers managed agent skills and configured develo
   ›  Run update-apps to apply updates
 ```
 
+In an interactive terminal, the download meter updates in place up to twice a second.
+
+```text
+  ↓ Homebrew   ━━━━━━━───────────────   ≈35%   6.3 MB   85.0 KB/s   ETA 02:13
+```
+
+Homebrew writes a decompressed catalog. The speed measures its growth on disk.
+The `≈` marks estimates based on the previous catalog size. Direct downloads
+use the server's reported size. If the total is unknown or the estimate is
+exceeded, the line shows bytes, speed and elapsed time. After five seconds
+without new data, **Waiting** replaces the speed and ETA.
+
+The meter also tracks managed cask fetches. Installation commands and the App
+Store keep their own output and prompts. No extra requests are made.
+Use `--plain`, `--verbose` or `--json` to skip live progress. It also stays off
+when either output stream is redirected.
+
 After a run, **Updated** identifies an app that changed. **Completed** means a
 manager finished successfully. It may have found nothing to update. Use
 `update-apps list` to see which source manages each app.

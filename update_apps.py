@@ -78,8 +78,11 @@ def manager_environment():
 
 
 def capture(args, timeout=120):
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=manager_environment(), timeout=timeout)
+    monitor = (ui.download("App download", ui.brew_reader(False))
+               if args[:2] == ["brew", "fetch"] and ui.downloads_enabled() else contextlib.nullcontext())
+    with monitor:
+        result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=manager_environment(), timeout=timeout)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip()[-1500:])
     return result.stdout
@@ -94,6 +97,11 @@ def execute(args, label, *, verbose=False):
     env = manager_environment()
     if args[:3] == ["brew", "reinstall", "--cask"]:
         env["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"] = "1"
+    if args[:2] == ["brew", "update"] and ui.downloads_enabled() and hasattr(sys.stderr, "buffer"):
+        sample = ui.brew_reader(True)
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as process:
+            ui.relay_metadata(process.stdout, sample)
+            return process.wait()
     return subprocess.run(args, stdout=sys.stderr, env=env).returncode
 
 
@@ -117,10 +125,15 @@ def download_file(url, destination, max_bytes=512 * 1024 * 1024):
     with urllib.request.urlopen(request, timeout=60) as response:
         if urllib.parse.urlparse(response.geturl()).scheme != "https":
             raise RuntimeError("Download redirected away from HTTPS")
-        with Path(destination).open("xb") as output:
-            size = 0
+        size = 0
+        total = getattr(response, "length", None)
+        if not isinstance(total, int) or not 0 < total <= max_bytes:
+            total = None
+        with Path(destination).open("xb") as output, ui.download("Download", lambda: (1, size, total)) as live:
+            # read1 reports partial network reads even on very slow connections.
+            read = getattr(response, "read1", response.read) if live else response.read
             while True:
-                chunk = response.read(1024 * 1024)
+                chunk = read(1024 * 1024)
                 if not chunk:
                     break
                 size += len(chunk)
@@ -1195,7 +1208,7 @@ def main(argv=None):
             data = get_json(args.url)
         else:
             lock = contextlib.nullcontext() if read_only else update_lock()
-            with lock:
+            with lock, ui.live_downloads(not (read_only or as_json or plain or verbose)):
                 inventory = discover(include_formulae=as_json and command == "list")
                 if command == "list":
                     data = inventory

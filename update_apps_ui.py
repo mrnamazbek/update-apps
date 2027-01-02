@@ -1,12 +1,19 @@
 """Human terminal views. No package manager or network calls."""
 
 import contextlib
+import math
 import os
 import re
+import select
 import shutil
 import subprocess
+import stat
 import sys
+import threading
+import time
 import unicodedata
+from contextvars import ContextVar
+from pathlib import Path
 
 import app_channels
 
@@ -76,6 +83,203 @@ def wrap(text, width):
             used += size
     if line:
         yield line
+
+
+_live = ContextVar("live_downloads", default=False)
+
+
+@contextlib.contextmanager
+def live_downloads(enabled):
+    token = _live.set(enabled and interactive() and sys.stderr.isatty())
+    try:
+        yield
+    finally:
+        _live.reset(token)
+
+
+def downloads_enabled():
+    return _live.get()
+
+
+def _amount(size):
+    for suffix in ("B", "KB", "MB", "GB"):
+        if size < 1000 or suffix == "GB":
+            return (f"{size:.0f}" if suffix == "B" or size >= 100 else f"{size:.1f}") + " " + suffix
+        size /= 1000
+
+
+def _clock(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{hours}:" if hours else "") + f"{minutes:02}:{seconds:02}"
+
+
+class Transfer:
+    """Estimate time from changes in one stream. Never mix retries or files."""
+
+    def __init__(self, label, start, estimated=False):
+        self.label = label
+        self.start = start
+        self.estimated = estimated
+        self.key = None
+        self.rate = self.size = self.width = 0
+        self.last = ""
+        self.changed = start
+        self.color = "NO_COLOR" not in os.environ
+
+    def line(self, now, sample, columns):
+        elapsed = _clock(now - self.start)
+        if sample is None:
+            self.key = None
+            return f"  {self.label}  ·  {elapsed}"[:columns - 1]
+        key, size, total = sample
+        if key != self.key or size < self.size or (size > self.size and now - self.changed >= 5):
+            self.rate = 0
+            self.key, self.size, self.changed = key, size, now
+        elif size > self.size and now > self.changed:
+            speed = (size - self.size) / (now - self.changed)
+            self.rate = 0.7 * self.rate + 0.3 * speed if self.rate else speed
+            self.size, self.changed = size, now
+        if now - self.changed >= 5:
+            self.rate = 0
+        known = total and (size < total or (size == total and not self.estimated))
+        percent = ("≈" if self.estimated else "") + f"{100 * size // total}%" if known else ""
+        rate = _amount(self.rate) + "/s" if self.rate else ""
+        eta = _clock(math.ceil((total - size) / self.rate)) if known and self.rate else ""
+        timing = "ETA " + eta if eta else elapsed + " elapsed"
+        if now - self.changed >= 5:
+            timing = "Waiting " + _clock(now - self.changed)
+        amount = _amount(size)
+        detail = "   ".join(part for part in (percent, amount, rate, timing) if part)
+        prefix = f"  ↓ {self.label}   "
+        room = min(22, columns - cells(prefix + detail) - 4)
+        if known and room >= 6:
+            filled = room * size // total
+            return prefix + "━" * filled + "─" * (room - filled) + "   " + detail
+        compact = " ".join(part for part in (percent or amount, rate, timing) if part)
+        for text in (prefix + detail, "  " + detail, compact, compact.replace("ETA ", "")):
+            if cells(text) < columns:
+                return text
+        return compact[:columns - 1]
+
+    def draw(self, sample):
+        columns = shutil.get_terminal_size().columns
+        if columns < 26:
+            self.clear()
+            return
+        text = self.line(time.monotonic(), sample, columns)
+        if text == self.last:
+            return
+        self.last = text
+        width = cells(text)
+        if self.color:
+            text = re.sub("↓|━+", lambda m: "\033[36m" + m[0] + "\033[0m", text)
+        padding = " " * max(0, min(self.width, columns - 1) - width)
+        sys.stderr.write("\r" + text + padding + "\r")
+        sys.stderr.flush()
+        self.width = width
+
+    def clear(self):
+        if self.width:
+            sys.stderr.write("\r" + " " * min(self.width, shutil.get_terminal_size().columns - 1) + "\r")
+            sys.stderr.flush()
+            self.width = 0
+            self.last = ""
+
+
+def brew_reader(metadata):
+    """Find one fresh transfer and stat only that path until it disappears."""
+    cache = Path(os.environ.get("HOMEBREW_CACHE") or Path.home() / "Library/Caches/Homebrew")
+    api = cache / "api"
+    directories = (api / "internal", api) if metadata else (cache / "downloads",)
+    suffix = ".jws.json.new" if metadata else ".incomplete"
+    since = time.time_ns()
+    active = None
+    total = None
+
+    def current(path):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return None
+        if stat.S_ISREG(info.st_mode) and info.st_ctime_ns >= since:
+            return info
+        return None
+
+    def sample():
+        nonlocal active, total
+        info = current(active) if active else None
+        if info is None:
+            active = total = None
+            for directory in directories:
+                try:
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if entry.name.endswith(suffix) and (info := current(entry.path)):
+                                active = entry.path
+                                break
+                except OSError:
+                    continue
+                if active:
+                    break
+            if not active:
+                return None
+            if metadata:
+                # Homebrew decompresses into *.new. The old file is only an estimate.
+                with contextlib.suppress(OSError):
+                    previous = os.lstat(active[:-4])
+                    if stat.S_ISREG(previous.st_mode):
+                        total = previous.st_size
+        return (info.st_dev, info.st_ino), info.st_size, total
+
+    return sample
+
+
+def relay_metadata(output, sample):
+    """Erase the meter before each native message. Forward partial prompts immediately."""
+    meter = Transfer("Homebrew", time.monotonic(), estimated=True)
+    new_line = True
+    try:
+        while True:
+            if not select.select([output], [], [], 0.5)[0]:
+                if new_line:
+                    meter.draw(sample())
+                continue
+            chunk = output.read1(65536)
+            if not chunk:
+                break
+            meter.clear()
+            sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+            new_line = chunk.endswith(b"\n")
+    finally:
+        meter.clear()
+
+
+@contextlib.contextmanager
+def download(label, sample):
+    """Observe a blocked transfer without a second network request."""
+    if not _live.get():
+        yield False
+        return
+    meter = Transfer(label, time.monotonic())
+    stop = threading.Event()
+
+    def render():
+        try:
+            while not stop.wait(0.5):
+                meter.draw(sample())
+        except (OSError, ValueError):
+            pass  # The terminal may have closed.
+
+    worker = threading.Thread(target=render, daemon=True, name="download-progress")
+    worker.start()
+    try:
+        yield True
+    finally:
+        stop.set()
+        worker.join()
+        meter.clear()
 
 
 def chartli_bars(executable, counts, columns):
